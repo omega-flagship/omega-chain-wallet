@@ -1,16 +1,57 @@
-# Omega Chain Wallet
+# ASI:chain Wallet
 
-Chain Wallet stores the Hive host’s F1R3node secp256k1 deploy signers. In **Apps → Chain Wallet**, viewers see signer names and full uncompressed public keys. The signed-in Hive local operator can generate, import and rename signers. Deploy signing runs on the host.
+ASI:chain Wallet stores the Hive host’s F1R3node secp256k1 deploy signers. In **Apps → ASI:chain Wallet**, the Signers table lists each signer’s name and ASI wallet address. Use the copy button beside the address to copy it. Each signer’s **⋯** menu can show or copy its full uncompressed public key. The signed-in Hive local operator can generate, import and rename signers. Deploy signing runs on the host.
 
 ## Manage signers in OmegaHive
 
-Open **Apps → Chain Wallet** after initializing the host wallet.
+Open **Apps → ASI:chain Wallet → Signers** after initializing the host wallet.
 
 - **Generate key** creates a new secp256k1 signer on the host. You can enter a name before saving. A new signer starts unfunded.
 - **Import key** accepts a 64-digit hex private key in a masked field. The browser encrypts it for the wallet process using Web Crypto RSA-OAEP with SHA-256. Use HTTPS or localhost. A Hive restart rotates the import recipient. Refresh the app if an import was interrupted. For encrypted F1R3node PKCS#8 files, use the host CLI below.
 - **Rename** adds, changes or clears the name of any signer, including keys previously added through the CLI. Importing an existing key preserves its name unless you supply another one. The app reports when a duplicate import changes the name.
 
 Names are visible to everyone who can view the app. The host stores them in owner-only `.name` files alongside the encrypted records. A name identifies a signer in the interface. Chain integrations continue to select it by its public key.
+
+## Configure ASI:chain networks
+
+In **Networks**, the local operator can see the Hive service’s configured chain, shard, observer URL and validator URL. **Add network** starts from a local shard or the ASI public testnet. Give the profile a name and save its connection settings. Local nodes use loopback HTTP. The ASI public preset pairs its HTTPS observer and validator. Adding a profile stores settings without sending a transaction.
+
+Network profiles are shared across swarms. Editing a profile applies to its assignments on their next use. Remove an unused profile from the list. Click **Edit** on any network row to change its name or connection settings. The **Wallet default** row starts with the Hive service’s connection. Editing only its name keeps it connected to the Hive service. Saving different connection settings changes the default used by wallet-backed actions across swarms. To follow the Hive service again, click **Edit → Use Hive settings → Save network**.
+
+## Native balances and the testnet faucet
+
+Open **Apps → ASI:chain Wallet → Native Balances** as the local Hive operator. Each row shows a signer's ASI address and its native balance on a configured network. Use **Refresh** to read current balances. Larger wallets have multiple pages. The host checks the observer's network and shard, reads its published token precision, and queries `/api/balance/<address>`. If the observer omits token precision, the wallet shows exact atomic units. An unreachable observer produces an error on its own rows.
+
+**Faucet** requests test ASI for the address in a public testnet row. The host submits the request and shows the returned deploy ID. Refresh after finalization to see the new balance. Local networks have no testnet faucet.
+
+Set `TESTNET_FAUCET_URL`, `TESTNET_FAUCET_USER`, and `TESTNET_FAUCET_PASS` on the Hive service or in the wallet source checkout's ignored `.env` when installed in editable mode. Service environment variables take precedence. Set the URL to the HTTPS faucet site or its API base (for example, `https://faucet.testnet.asichain.io` or `https://faucet.testnet.asichain.io/api`). The wallet uses HTTP Basic authentication on the host. A faucet request sends only the signer's derived public address to the configured faucet.
+
+## Choose a signer and network for a swarm or mind
+
+Open **Apps → ASI:chain Wallet → Assignments** as the local Hive operator. Switch swarms using **Ω → Works in**. In **Current assignments**, click **Assign** on the **Swarm default** row or the row for a mind. Choose the signer and network in the dialog, then click **Save assignment**. **Cancel** or **Escape** discards your edits.
+
+The **Current assignments** table shows each effective signer and network, with the source under each value. A mind can override either field independently. **App fallback** keeps the calling app’s signer, and **Use wallet default** inherits the connection shown on the default network row.
+
+Choose **No assignment** to disable new wallet-backed signing requests. On a mind, this also blocks its swarm and app fallbacks. On a swarm, it applies to minds inheriting that default. A mind with its own assigned signer can still use it. The table shows **No assignment** for each affected row.
+
+Each new deploy prepared through the wallet uses the mind’s assignment first, then its swarm’s default, then the calling app’s existing signer. Choose **Use swarm default** to clear a mind’s override or **Use app fallback** to clear the swarm default. Changes persist across restarts and apply on the next signing request. A deploy already signed keeps its signer. Other swarms have independent settings.
+
+Hive lists only minds visible to the operator in that swarm. Open the wallet in a specific swarm using `/#/program/omega-chain-wallet/<swarm-id>`. To list that swarm as an app home, include its ID under `omega-chain-wallet` in `HIVE_APP_HOMES`.
+
+### Use the assignment when preparing a deploy
+
+For a network-independent operation, resolve the signer and connection together in the Hive program’s authorized action handler. The caller submits through the same writer.
+
+```python
+from omega_chain_wallet.deploy import prepare_assigned_deploy
+
+writer, signed = prepare_assigned_deploy(ctx, term)
+writer.submit(signed)
+```
+
+For an installed contract tied to a particular chain, pass its existing writer to `prepare_deploy(ctx, writer, term)`. An explicit network assignment must match that writer’s chain, shard and both endpoints. DeFi Benchmark uses this path so its installed contract stays on its original network. Install the sibling `chain-tools[deploy]` host adapter with support for per-instance network settings.
+
+Pass `fallback=public_key` for an app-specific default, or omit it to use the deployer’s host configuration. For an owner-restricted contract, pass `owner_only=True, required=installing_public_key`. The DeFi Benchmark enforces this restriction. Assign its installing signer to minds that need to transact with it. An incompatible choice produces an error before submission.
 
 ## Set up a wallet
 
@@ -57,7 +98,7 @@ PY
 export HIVE_APP_PINS
 ```
 
-Start Hive with that environment. Open Chain Wallet in a swarm and use **Refresh** after adding a key through the CLI. The list belongs to the host and is visible to users with access to that app. After an update, reinstall the host package and refresh the app pin.
+Start Hive with that environment. Open ASI:chain Wallet in a swarm and use **Refresh** after adding a key through the CLI. The list belongs to the host and is visible to users with access to that app. After an update, reinstall the host package and refresh the app pin.
 
 ## Sign benchmark deploys
 
@@ -76,7 +117,7 @@ The adapter signs the canonical deploy digest locally and sends the public key a
 
 | Location | Contents | Override |
 | --- | --- | --- |
-| `$XDG_DATA_HOME/omega-chain-wallet` (defaults under `~/.local/share`) | Authenticated encrypted signing records and `wallet.id` | `OMEGA_CHAIN_WALLET_DIR` |
+| `$XDG_DATA_HOME/omega-chain-wallet` (defaults under `~/.local/share`) | Encrypted signer records, names, per-swarm assignments and `wallet.id` | `OMEGA_CHAIN_WALLET_DIR` |
 | `$XDG_CONFIG_HOME/omega-chain-wallet` (defaults under `~/.config`) | 32-byte wrapping key in `wrapping.key` | `OMEGA_CHAIN_WALLET_CONFIG_DIR` |
 
 Use separate directories on a local Linux filesystem under trusted parent directories. Apply path overrides consistently to the CLI and the Hive service. Directories are created with mode `0700`. Files are published atomically with mode `0600`. Each record uses AES-256-GCM with a random nonce and authenticates its format and public key. A wallet identity check catches a mismatched wrapping key before adding or signing with a key.

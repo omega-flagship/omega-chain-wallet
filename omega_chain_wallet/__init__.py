@@ -1,6 +1,6 @@
 """Operator-owned F1R3node signing keys. The Hive view reads public metadata."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import hmac
@@ -11,19 +11,13 @@ import re
 import secrets
 import stat
 import time
-import unicodedata
 
 from coincurve import PrivateKey, PublicKey
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-
-class WalletError(ValueError):
-    """A message safe to pass to the caller."""
-
-
-class WalletChanged(WalletError):
-    """The caller viewed an older wallet snapshot."""
+from .networks import HOST, NetworkProfile, profile_id
+from .validation import WalletChanged, WalletError, _name
 
 
 def wallet_revision(entries):
@@ -37,16 +31,75 @@ class SignerPage:
     number: int
     pages: int
     revision: str
+    extra_names: dict[str, str] = field(default_factory=dict)
 
 
-def _name(value):
-    if not isinstance(value, str) or len(value) > 80 or any(
-        unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value
-    ):
-        raise WalletError("Use a single-line name of up to 80 characters without control characters.")
-    if re.search(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])", value):
-        raise WalletError("Choose a display name without private key material.")
-    return value.strip()
+def _scope_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+        raise WalletError("Expected a Hive swarm or mind ID.")
+    return value
+
+
+# A persisted choice distinct from both a public key and the inherited (null) setting.
+NO_ASSIGNMENT = "none"
+
+
+def _signer_choice(value):
+    return NO_ASSIGNMENT if value == NO_ASSIGNMENT else _public_bytes(value).hex()
+
+
+@dataclass
+class SwarmSigners:
+    swarm: str
+    default: str | None
+    minds: dict[str, str]
+    network: str | None = None
+    mind_networks: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def revision(self):
+        values = [self.swarm, self.default, sorted(self.minds.items())]
+        if self.network or self.mind_networks:
+            values.extend([self.network, sorted(self.mind_networks.items())])
+        return wallet_revision(values)
+
+    def selected(self, mind=None):
+        """Return a signing key or None for the app fallback. An explicit opt-out refuses signing."""
+        choice = self.minds.get(mind, self.default)
+        if choice == NO_ASSIGNMENT:
+            raise WalletError("Signing is disabled by the No assignment setting.")
+        return choice
+
+
+_ASSIGNMENT_LIMIT = 1024 * 1024
+
+
+def _assignment_file(swarm):
+    return "swarm-" + hashlib.sha256(_scope_id(swarm).encode("ascii")).hexdigest() + ".json"
+
+
+def _assignments(vault, swarm):
+    try:
+        return _read_assignments(vault, _assignment_file(swarm))
+    except FileNotFoundError:
+        return SwarmSigners(swarm, None, {})
+
+
+def _read_assignments(vault, filename):
+    raw = _read(vault, filename, _ASSIGNMENT_LIMIT, exact=False)
+    try:
+        data = json.loads(raw)
+        if (not {"swarm", "default", "minds"} <= set(data) <= {"swarm", "default", "minds", "network", "mind_networks"}
+                or _assignment_file(data["swarm"]) != filename
+                or not isinstance(data["minds"], dict) or not isinstance(data.get("mind_networks", {}), dict)):
+            raise ValueError
+        default = None if data["default"] is None else _signer_choice(data["default"])
+        minds = {_scope_id(m): _signer_choice(key) for m, key in data["minds"].items()}
+        network = profile_id(data["network"]) if data.get("network") is not None else None
+        mind_networks = {_scope_id(m): profile_id(n) for m, n in data.get("mind_networks", {}).items()}
+    except (TypeError, ValueError, UnicodeError):
+        raise WalletError("Could not read the wallet assignments for this swarm.") from None
+    return SwarmSigners(data["swarm"], default, minds, network, mind_networks)
 
 
 DOMAIN = b"omega-chain-wallet/v1/"
@@ -157,6 +210,54 @@ def _binding(master):
     return hmac.digest(master, DOMAIN + b"keyring", "sha256")
 
 
+_DEFAULT_NETWORK_FILE = "network-default.json"
+
+
+def _saved_default_network(vault, *, connection_only=False):
+    try:
+        raw = _read(vault, _DEFAULT_NETWORK_FILE, 4096, exact=False)
+    except FileNotFoundError:
+        return None
+    try:
+        fields = json.loads(raw)
+        if isinstance(fields, dict) and fields.keys() == {"name"}:
+            profile = NetworkProfile.parse(NetworkProfile.host().fields() | fields)
+            return None if connection_only else profile
+        return NetworkProfile.parse(fields)
+    except (TypeError, ValueError):
+        raise WalletError("Could not read the wallet default network.") from None
+
+
+def _networks(vault):
+    default = _saved_default_network(vault) if vault is not None else None
+    profiles = {HOST: default or NetworkProfile.host()}
+    if vault is not None:
+        try:
+            raw = _read(vault, "networks.json", 128 * 1024, exact=False)
+        except FileNotFoundError:
+            return profiles
+        try:
+            records = json.loads(raw)
+            if not isinstance(records, dict) or HOST in records:
+                raise ValueError
+            profiles.update({profile_id(key): NetworkProfile.parse(data) for key, data in records.items()})
+        except (TypeError, ValueError):
+            raise WalletError("Could not read the wallet network profiles.") from None
+    return profiles
+
+
+def _write_networks(vault, profiles):
+    data = {k: p.fields() for k, p in profiles.items() if k != HOST}
+    _publish(vault, "networks.json", json.dumps(data, sort_keys=True).encode("ascii"), replace=True)
+
+
+def network_revision(profiles):
+    return wallet_revision([(key, profile.fields()) for key, profile in sorted(profiles.items())])
+
+
+_KEEP = object()
+
+
 class Wallet:
     def __init__(self, vault, config):
         self.vault = Path(vault).expanduser().absolute()
@@ -239,7 +340,7 @@ class Wallet:
         except FileNotFoundError:
             return []
 
-    def signer_page(self, number=1, *, size=32, focus=None):
+    def signer_page(self, number=1, *, size=32, focus=None, named_keys=()):
         try:
             with _directory(self.vault) as vault:
                 _lock(vault, fcntl.LOCK_SH, bounded=True)
@@ -254,7 +355,9 @@ class Wallet:
                     number = keys.index(focus) // size + 1
                 entries = [(key, _read_name(vault, key) if key in names else "")
                            for key in keys[(number - 1) * size:number * size]]
-                return SignerPage(entries, count, number, pages, revision)
+                off_page = set(named_keys).intersection(names) - dict(entries).keys()
+                extra_names = {key: _read_name(vault, key) for key in sorted(off_page)}
+                return SignerPage(entries, count, number, pages, revision, extra_names)
         except FileNotFoundError:
             return SignerPage([], 0, 1, 1, wallet_revision([]))
 
@@ -336,6 +439,145 @@ class Wallet:
         except ValueError:
             raise WalletError("Invalid secp256k1 private key.") from None
         return self._store(key, name, revision)
+
+    def networks(self):
+        try:
+            with _directory(self.vault) as vault:
+                _lock(vault, fcntl.LOCK_SH, bounded=True)
+                return _networks(vault)
+        except FileNotFoundError:
+            return _networks(None)
+
+    def save_network(self, key, fields, *, revision):
+        profile = NetworkProfile.parse(fields)
+        with _directory(self.vault, create=True) as vault:
+            _lock(vault, fcntl.LOCK_EX, bounded=True)
+            profiles = _networks(vault)
+            if revision != network_revision(profiles):
+                raise WalletChanged("Networks changed. Refresh and try again.")
+            if key is None:
+                if len(profiles) >= 33:
+                    raise WalletError("The wallet supports up to 32 saved networks.")
+                key = "net-" + secrets.token_hex(12)
+            elif profile_id(key) not in profiles:
+                raise WalletError("Choose an editable saved network.")
+            if any(p.name.casefold() == profile.name.casefold() for k, p in profiles.items() if k != key):
+                raise WalletError("A network already uses this name.")
+            host = NetworkProfile.host()
+            if key == HOST:
+                if profile != host:
+                    fields = profile.fields()
+                    # A display-only rename continues to follow the Hive connection.
+                    if fields == (host.fields() | {"name": profile.name}):
+                        fields = {"name": profile.name}
+                    _publish(vault, _DEFAULT_NETWORK_FILE, json.dumps(fields).encode("ascii"), replace=True)
+                elif _exists(vault, _DEFAULT_NETWORK_FILE):
+                    os.unlink(_DEFAULT_NETWORK_FILE, dir_fd=vault)
+                    os.fsync(vault)
+            else:
+                if profile.name.casefold() == host.name.casefold():
+                    raise WalletError("The Hive network name is reserved for the wallet default.")
+                profiles[key] = profile
+                _write_networks(vault, profiles)
+            return key
+
+    def remove_network(self, key, *, revision):
+        if profile_id(key) == HOST:
+            raise WalletError("The default network can be edited or restored to the Hive settings.")
+        with _directory(self.vault) as vault:
+            _lock(vault, fcntl.LOCK_EX, bounded=True)
+            profiles = _networks(vault)
+            if revision != network_revision(profiles) or key not in profiles:
+                raise WalletChanged("Networks changed. Refresh and try again.")
+            for filename in os.listdir(vault):
+                if re.fullmatch(r"swarm-[0-9a-f]{64}\.json", filename):
+                    settings = _read_assignments(vault, filename)
+                    if key == settings.network or key in settings.mind_networks.values():
+                        raise WalletError("This network is assigned. Clear its assignments before removing it.")
+            del profiles[key]
+            _write_networks(vault, profiles)
+
+    def assignments(self, swarm):
+        """Public signer preferences for one swarm. An older wallet starts with none."""
+        _scope_id(swarm)
+        try:
+            with _directory(self.vault) as vault:
+                _lock(vault, fcntl.LOCK_SH, bounded=True)
+                return _assignments(vault, swarm)
+        except FileNotFoundError:
+            return SwarmSigners(swarm, None, {})
+
+    def assign(self, swarm, mind, public, *, revision, catalog_revision=None, network=_KEEP, networks_revision=None):
+        """Store a public key, NO_ASSIGNMENT to disable signing, or None to inherit."""
+        filename = _assignment_file(swarm)
+        if mind is not None:
+            _scope_id(mind)
+        if public is not None:
+            public = _signer_choice(public)
+        with _directory(self.vault, create=public == NO_ASSIGNMENT or network is not _KEEP) as vault:
+            _lock(vault, fcntl.LOCK_EX, bounded=True)
+            settings = _assignments(vault, swarm)
+            if catalog_revision is not None and self._catalog(vault)[2] != catalog_revision:
+                raise WalletChanged("The signer list changed. Refresh and try again.")
+            if revision != settings.revision:
+                raise WalletChanged("Wallet assignments changed. Refresh and try again.")
+            if public not in (None, NO_ASSIGNMENT) and not _exists(vault, public + ".owk"):
+                raise WalletError("The selected signer is absent from the wallet.")
+            if network is not _KEEP:
+                profiles = _networks(vault)
+                if networks_revision is not None and networks_revision != network_revision(profiles):
+                    raise WalletChanged("Networks changed. Refresh and try again.")
+                if network is not None and profile_id(network) not in profiles:
+                    raise WalletError("Choose a saved network.")
+                if mind is None:
+                    settings.network = network
+                elif network is None:
+                    settings.mind_networks.pop(mind, None)
+                else:
+                    settings.mind_networks[mind] = network
+            if mind is None:
+                settings.default = public
+            elif public is None:
+                settings.minds.pop(mind, None)
+            else:
+                settings.minds[mind] = public
+            record = {"swarm": swarm, "default": settings.default, "minds": settings.minds}
+            if settings.network or settings.mind_networks:
+                record.update(network=settings.network, mind_networks=settings.mind_networks)
+            data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+            if len(data) > _ASSIGNMENT_LIMIT:
+                raise WalletError("The swarm's signer configuration is full.")
+            _publish(vault, filename, data, replace=True)
+
+    def selection_for_context(self, ctx):
+        """Resolve only the actor and swarm supplied by Hive for this host-side action."""
+        swarm = _scope_id(getattr(ctx, "swarm_id", None))
+        actor = getattr(ctx, "actor", None) or {}
+        if getattr(ctx, "read_only", False) or actor.get("swarm_id") != swarm:
+            raise WalletError("Signing requires a Hive action in the actor's current swarm.")
+        if actor.get("kind") == "mind" and actor.get("route") == "agent":
+            mind = _scope_id(actor.get("id"))
+        elif actor.get("kind") == "person" and actor.get("route") == "operator":
+            mind = None
+        else:
+            raise WalletError("Signing requires an authenticated Hive actor.")
+        try:
+            with _directory(self.vault) as vault:
+                _lock(vault, fcntl.LOCK_SH, bounded=True)
+                settings = _assignments(vault, swarm)
+                signer = settings.selected(mind)
+                network = settings.mind_networks.get(mind, settings.network)
+                if network is None:
+                    return signer, _saved_default_network(vault, connection_only=True)
+                profile = _networks(vault).get(network)
+                if profile is None:
+                    raise WalletError("The assigned network is missing.")
+                return signer, profile
+        except FileNotFoundError:
+            return None, None
+
+    def signer_for_context(self, ctx):
+        return self.selection_for_context(ctx)[0]
 
     def sign_digest(self, public_key, digest):
         """Host-only DER signature over an already hashed F1R3node deploy."""

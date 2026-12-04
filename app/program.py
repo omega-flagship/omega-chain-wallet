@@ -9,7 +9,9 @@ from threading import Lock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from omega_chain_wallet import Wallet, WalletChanged, WalletError
+from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
+from omega_chain_wallet.networks import NetworkProfile
+from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
 
 
 # Only the host process holds the import recipient's private key. Reloading the app rotates it.
@@ -31,8 +33,19 @@ def describe():
     return {"contract": "0.1", "actions": [
                 {"id": "generate", "label": "Generate key", "applies_to": [], "params": {"name": name}},
                 {"id": "import", "label": "Import key", "applies_to": [],
-                 "params": {"name": name, "envelope": "Encrypted signer from the Chain Wallet interface"}},
-                {"id": "rename", "label": "Rename signer", "applies_to": ["public-key"], "params": {"name": name}}],
+                 "params": {"name": name, "envelope": "Encrypted signer from the ASI:chain Wallet interface"}},
+                {"id": "rename", "label": "Rename signer", "applies_to": ["public-key"], "params": {"name": name}},
+                {"id": "save-network", "label": "Save network", "applies_to": [],
+                 "params": {"profile": "Saved network to edit, or empty to add", "name": "Network name",
+                            "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL"}},
+                {"id": "remove-network", "label": "Remove network", "applies_to": [],
+                 "params": {"profile": "Unused saved network"}},
+                {"id": "request-faucet", "label": "Request testnet ASI", "applies_to": [],
+                 "params": {"profile": "ASI public testnet network", "signer": "Registered public key"}},
+                {"id": "assign", "label": "Set wallet assignment", "applies_to": [],
+                 "params": {"mind": "Target mind in this swarm, or empty for the swarm default",
+                            "network": "Saved network, or empty to inherit",
+                            "signer": "Registered public key, 'none' to disable signing, or empty to inherit"}}],
             "relations": [],
             "kinds": [{"id": "wallet", "label": "Wallet", "role": "other"},
                       {"id": "public-key", "label": "Public key", "role": "other"}]}
@@ -58,12 +71,37 @@ def _off_loop(fn):
 @_off_loop
 def view(ctx, focus, stage):
     match = re.fullmatch(r"page-([1-9][0-9]{0,8})", focus or "")
+    balances = re.fullmatch(r"balances-([1-9][0-9]{0,8})", focus or "")
+    viewer = getattr(ctx, "viewer", None)
+    swarm = getattr(ctx, "swarm_id", None)
+    assignments = None
+    profiles = None
+    named_keys = set()
     try:
-        page = Wallet.from_env().signer_page(int(match[1]) if match else 1,
-                                             focus=None if match else focus)
+        wallet = Wallet.from_env()
+        if _operator(viewer, "operator"):
+            profiles = wallet.networks()
+            host_network = NetworkProfile.host().fields()
+        if profiles is not None and swarm and viewer.get("swarm_id") == swarm:
+            settings = wallet.assignments(swarm)
+            minds = [{"id": m["id"], "name": m["name"], "signer": settings.minds.get(m["id"]),
+                      "network": settings.mind_networks.get(m["id"])}
+                     for m in ctx.agents()]
+            assignments = {"swarm": swarm, "name": ctx.swarm["name"], "default": settings.default,
+                           "network": settings.network, "minds": minds}
+            named_keys.update(m["signer"] for m in minds if m["signer"])
+            if settings.default:
+                named_keys.add(settings.default)
+            named_keys.discard(NO_ASSIGNMENT)
+        number = int(match[1]) if match else 1
+        if balances and profiles:
+            # Eight-row batches always fit inside one 32-signer catalog page.
+            number = (int(balances[1]) - 1) * BATCH // (SIGNERS_PER_PAGE * len(profiles)) + 1
+        page = wallet.signer_page(number, size=SIGNERS_PER_PAGE, focus=None if match or balances else focus,
+                                  named_keys=named_keys)
     except (WalletError, OSError, RuntimeError) as exc:
         summary = str(exc) if isinstance(exc, WalletError) else "The host could not read the public key list."
-        return {"title": "Chain Wallet", "revision": "unavailable", "focus": "wallet",
+        return {"title": "ASI:chain Wallet", "revision": "unavailable", "focus": "wallet",
                 "items": [{"id": "wallet", "kind": "wallet", "label": "Wallet unavailable",
                            "summary": summary}], "links": []}
 
@@ -73,10 +111,24 @@ def view(ctx, focus, stage):
         der = _import_recipient().public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         root["import_recipient"] = base64.b64encode(der).decode("ascii")
+    revision = f"{page.revision}/{page.number}"
+    if profiles is not None:
+        root["host_network"] = host_network
+        root["networks"] = [{"id": key, **profile.fields()} for key, profile in profiles.items()]
+        revision += f"/{network_revision(profiles)}"
+        if balances:
+            root["balances"] = balance_page(page, profiles, int(balances[1]))
+    if assignments is not None:
+        assignments["signer_names"] = page.extra_names
+        root["assignments"] = assignments
+        revision += f"/{settings.revision}/{wallet_revision(assignments)[:20]}"
+    if "balances" in root:
+        revision += f"/balances-{wallet_revision(root['balances'])}"
     items = [root]
     for key, name in page.entries:
-        items.append({"id": key, "kind": "public-key", "label": name or key, "name": name, "public_key": key})
-    return {"title": "Chain Wallet", "revision": f"{page.revision}/{page.number}", "focus": "wallet",
+        items.append({"id": key, "kind": "public-key", "label": name or key, "name": name,
+                      "public_key": key, "address": native_address(key)})
+    return {"title": "ASI:chain Wallet", "revision": revision, "focus": "wallet",
             "items": items, "links": []}
 
 
@@ -95,13 +147,59 @@ def act(ctx, action, items, params):
     if not _operator(getattr(ctx, "actor", None), "person") or getattr(ctx, "read_only", False):
         return {"status": "refused", "message": "Only the Hive local operator can manage this wallet."}
     revision = params.get("base_revision")
-    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}/[1-9][0-9]*", revision):
+    pattern = r"([0-9a-f]{64})/[1-9][0-9]*(?:/([0-9a-f]{64})(?:/([0-9a-f]{64})/[0-9a-f]{20})?)?(?:/balances-[0-9a-f]{64})?"
+    match = re.fullmatch(pattern, revision) if isinstance(revision, str) else None
+    if not match:
         return {"status": "stale", "message": "Refresh the wallet before editing signers."}
-    revision = revision.split("/", 1)[0]
+    revision = match[1]
     name = params.get("name", "")
     detail = {}
     try:
         wallet = Wallet.from_env()
+        if action == "request-faucet" and not items:
+            if set(params) != {"base_revision", "profile", "signer"}:
+                raise WalletError("Choose a saved signer and testnet network.")
+            profiles = wallet.networks()
+            key = params["signer"]
+            if not isinstance(key, str) or not re.fullmatch(r"04[0-9a-f]{128}", key):
+                raise WalletError("Choose a registered signer.")
+            page = wallet.signer_page(focus=key)
+            if revision != page.revision or match[2] != network_revision(profiles):
+                raise WalletChanged("The signer or network list changed. Refresh balances before requesting funds.")
+            if key not in dict(page.entries):
+                raise WalletError("Choose a registered signer.")
+            profile = params["profile"]
+            if not isinstance(profile, str) or profile not in profiles:
+                raise WalletError("Choose a saved network.")
+            return {"status": "done", "detail": {"deploy_id": request_faucet(profiles[profile], key)}}
+        if action in ("save-network", "remove-network") and not items:
+            if not match[2]:
+                raise WalletChanged("Refresh the network list before editing.")
+            fields = {k: v for k, v in params.items() if k not in ("base_revision", "profile")}
+            if action == "remove-network":
+                if fields:
+                    raise WalletError("Choose a saved network to remove.")
+                wallet.remove_network(params.get("profile"), revision=match[2])
+                return {"status": "done", "message": "Network removed."}
+            key = wallet.save_network(params.get("profile") or None, fields, revision=match[2])
+            return {"status": "done", "detail": {"profile": key}, "message": "Network saved."}
+        if action == "assign" and not items:
+            swarm = getattr(ctx, "swarm_id", None)
+            if not swarm or ctx.actor.get("swarm_id") != swarm or not match[3]:
+                raise WalletError("Open the wallet in the swarm you want to configure.")
+            if set(params) - {"base_revision", "mind", "signer", "network"} or not isinstance(params.get("signer"), str):
+                raise WalletError("Choose a signer, No assignment, or the inheritance option.")
+            mind = params.get("mind", "")
+            if not isinstance(mind, str) or (mind and not any(m["id"] == mind for m in ctx.agents())):
+                raise WalletError("Choose a visible mind in this swarm.")
+            options = {}
+            if "network" in params:
+                if not isinstance(params["network"], str):
+                    raise WalletError("Choose a network or the inheritance option.")
+                options.update(network=params["network"] or None, networks_revision=match[2])
+            wallet.assign(swarm, mind or None, params["signer"] or None, revision=match[3],
+                          catalog_revision=revision, **options)
+            return {"status": "done", "message": "Wallet assignment saved."}
         if action == "generate" and not items:
             public = wallet.generate(name, revision=revision)
         elif action == "import" and not items:
