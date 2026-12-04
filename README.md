@@ -1,6 +1,6 @@
 # ASI:chain Wallet
 
-ASI:chain Wallet stores the Hive host’s F1R3node secp256k1 deploy signers. In **Apps → ASI:chain Wallet**, viewers see signer names and shortened public keys. Each signer’s **⋯** menu can show or copy its full uncompressed public key. The signed-in Hive local operator can generate, import and rename signers. Deploy signing runs on the host.
+ASI:chain Wallet stores the Hive host’s F1R3node secp256k1 deploy signers. In **Apps → ASI:chain Wallet**, the Signers table lists each signer’s name and ASI wallet address. Use the copy button beside the address to copy it. Each signer’s **⋯** menu can show or copy its full uncompressed public key. The signed-in Hive local operator can generate, import and rename signers. Deploy signing runs on the host.
 
 ## Manage signers in OmegaHive
 

@@ -24,7 +24,7 @@ button, .key-menu summary {
 }
 button:hover:enabled, .key-menu summary:hover { background-color: #372b47; border-color: var(--control); }
 button:disabled { opacity: .48; cursor: default; }
-button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, .full-key:focus-visible {
+button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, .wallet-address:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 3px;
 }
 .primary { background: linear-gradient(var(--accent), var(--accent-edge)); border-color: var(--accent-edge); color: var(--on-accent); }
@@ -40,7 +40,7 @@ h1 { display: flex; align-items: center; gap: 10px; white-space: nowrap; letter-
 [role="tab"] { min-height: 32px; border: 1px solid transparent; border-radius: 8px; padding: 0 12px; background: transparent; color: var(--secondary); font-size: 13px; }
 [role="tab"][aria-selected="true"] { color: var(--ink); background: #30243f; border-color: #544069; }
 main { width: min(100%, calc(880px + 2 * var(--gutter))); padding: 24px var(--gutter) 40px; }
-.page-header, .page-identity, .freshness, .actions, .list-heading, .row-head, .key-field, nav {
+.page-header, .page-identity, .freshness, .actions, .list-heading, .row-head, nav {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
 .page-header, .row-head { justify-content: space-between; gap: 12px; }
@@ -56,21 +56,22 @@ main { width: min(100%, calc(880px + 2 * var(--gutter))); padding: 24px var(--gu
 .icon-button { display: grid; place-items: center; min-height: 32px; width: 32px; padding: 0; border-radius: 6px; color: var(--secondary); font-size: 21px; }
 .actions { margin: 0 0 20px; }
 .list-heading { border-bottom: 1px solid var(--line); padding-bottom: 12px; margin: 20px 0 16px; }
-#keys, #networks { display: grid; gap: 8px; }
-.signer-card, #networks li, .card, #editor, .state-card, #assignment-table, #assignment-dialog {
+#networks { display: grid; gap: 8px; }
+#signer-table, #networks li, .card, #editor, .state-card, #assignment-table, #assignment-dialog {
   border: 1px solid var(--faint-line); border-radius: 20px; background: var(--panel);
 }
-.signer-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 99px; padding: 14px 12px 14px 20px; }
-.signer-info, .row-head strong { min-width: 0; overflow-wrap: anywhere; }
+.row-head strong { min-width: 0; overflow-wrap: anywhere; }
 .field-label, small, #page, .source, dt { color: var(--muted); font-size: 12px; }
 .field-label { display: block; margin-top: 6px; }
 code, .source-key { font: 12px/1.55 var(--mono); color: var(--secondary); overflow-wrap: anywhere; user-select: all; }
-.key-field { gap: 3px; }
-.copy-key { display: grid; place-items: center; width: 28px; min-height: 26px; padding: 0; border: 0; border-radius: 6px; color: var(--secondary); background: transparent; }
+.address-field { display: flex; align-items: center; gap: 6px; }
+.wallet-address { display: block; min-width: 0; max-width: 100%; overflow-x: auto; white-space: nowrap; overflow-wrap: normal; }
+.key-details:has(.full-key[hidden]) { display: none; }
+.copy-address { flex: none; display: grid; place-items: center; width: 28px; min-height: 26px; padding: 0; border: 0; border-radius: 6px; color: var(--secondary); background: transparent; }
 .copy-icon { position: relative; display: block; width: 10px; height: 10px; margin: 2px 0 0 2px; border: 1px solid currentColor; border-radius: 2px; }
 .copy-icon::before { position: absolute; content: ''; width: 6px; height: 6px; inset: -4px auto auto -4px; border-top: 1px solid; border-left: 1px solid; border-radius: 2px 0 0; }
 .full-key, #selected { display: block; padding: 8px 12px; border-radius: 8px; background: var(--well); margin-top: 8px; }
-.key-menu { position: relative; align-self: flex-start; }
+.key-menu { position: relative; width: max-content; margin-inline-start: auto; }
 .key-menu summary { list-style: none; display: grid; place-items: center; width: 36px; min-height: 36px; padding: 0; font-size: 22px; background: transparent; border-color: transparent; color: var(--secondary); }
 .key-menu summary::-webkit-details-marker { display: none; }
 .menu-items { position: absolute; right: 0; top: 100%; z-index: 1; min-width: 148px; padding: 4px; background: var(--chip); border: 1px solid var(--control); border-radius: 12px; box-shadow: 0 8px 28px #08051080; }
@@ -96,12 +97,17 @@ input, label select { display: block; width: 100%; margin-top: 6px; min-width: 0
 #networks dl { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 4px 16px; margin-top: 12px; }
 #networks dd { font: 12px/1.55 var(--mono); color: var(--secondary); overflow-wrap: anywhere; }
 #assignment-swarm { margin: 0 0 12px; max-width: 100%; }
-#assignment-table { border-spacing: 0; width: 100%; text-align: start; font-size: 13px; }
+#signer-table, #assignment-table { border-spacing: 0; width: 100%; text-align: start; font-size: 13px; }
+#signer-table { table-layout: fixed; }
+#signer-table th, #signer-table td { padding: 10px 14px; text-align: start; overflow-wrap: anywhere; }
+#signer-table thead th:first-child { width: 23%; }
+#signer-table thead th:last-child { width: 76px; text-align: end; }
+#signer-table tbody th { font-size: 15px; font-weight: 600; }
 #assignment-table caption { color: var(--ink); padding: 6px 0 12px; text-align: start; }
 #assignment-table th, #assignment-table td { padding: 12px; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
-#assignment-table thead th { color: var(--muted); font-size: 12px; font-weight: 500; }
+#signer-table thead th, #assignment-table thead th { color: var(--muted); font-size: 12px; font-weight: 500; }
 #assignment-table tbody th { font-weight: 600; }
-#assignment-table tbody tr > * { border-top: 1px solid var(--line); }
+#signer-table tbody tr > *, #assignment-table tbody tr > * { border-top: 1px solid var(--line); }
 #assignment-table button { white-space: nowrap; }
 #assignment-table tr > :last-child { width: 94px; text-align: end; }
 #assignment-table small { display: block; margin-top: 2px; }
@@ -127,6 +133,9 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
   [role="tab"] { padding: 0 9px; }
   main { padding-top: 18px; }
   .network-fields { grid-template-columns: 1fr; }
+  #signer-table th, #signer-table td { padding: 8px; }
+  #signer-table thead th:first-child { width: max(94px, 26%); }
+  #signer-table thead th:last-child { width: 60px; }
   #assignment-table { table-layout: fixed; font-size: 12px; }
   #assignment-table th, #assignment-table td { padding: 8px 5px; }
   #assignment-table tr > :last-child { width: 68px; }
@@ -134,8 +143,9 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
 }
 
 #balance-rows { display: grid; gap: 8px; }
-.balance-card { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) 108px; align-items: center; gap: 12px; padding: 16px 20px; border: 1px solid var(--faint-line); border-radius: 20px; background: var(--panel); overflow-wrap: anywhere; }
-.balance-address { display: block; margin-top: 4px; }
+.balance-card { display: grid; grid-template-columns: minmax(400px, 2.5fr) minmax(0, 1fr) minmax(0, 1fr) 108px; align-items: center; gap: 12px; padding: 16px 20px; border: 1px solid var(--faint-line); border-radius: 20px; background: var(--panel); overflow-wrap: anywhere; }
+.balance-owner { min-width: 0; }
+.balance-address { margin-top: 4px; }
 .balance-card .field-label { margin: 0 0 3px; }
 .balance-value { font-variant-numeric: tabular-nums; }
 #balance-pages { margin: 0 0 12px; }
@@ -145,10 +155,14 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
 #balance-status, #balance-feedback { margin: 0 0 12px; overflow-wrap: anywhere; }
 #balance-feedback[data-error] { color: var(--error); }
 #balance-feedback code { display: block; }
-@media (max-width: 700px) {
+@media (max-width: 800px) {
   .balance-card { grid-template-columns: repeat(2, minmax(0,1fr)); padding: 14px; }
   .balance-owner { grid-column: 1 / -1; }
   .balance-action { grid-column: 1 / -1; text-align: start; }
+}
+
+@media (max-width: 440px) {
+  .balance-address { font-size: clamp(11px, 2.64vw, 12px); }
 }
 
 /* Inter Latin variable font, distributed by Google Fonts for offline use in this app.

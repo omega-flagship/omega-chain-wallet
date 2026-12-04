@@ -395,7 +395,7 @@ async function changeNetwork(action, params) {
   }
 }
 
-function selectPublicKey(field) {
+function selectText(field) {
   field.hidden = false;
   const range = document.createRange();
   range.selectNodeContents(field);
@@ -404,29 +404,29 @@ function selectPublicKey(field) {
   selection.addRange(range);
 }
 
-async function copyPublicKey(key, field) {
+async function copyField(field, label) {
   const version = contextVersion;
   // The host can disallow clipboard.writeText in its isolated app frame.
   const policy = document.permissionsPolicy || document.featurePolicy;
   if (navigator.clipboard && (!policy || policy.allowsFeature('clipboard-write'))) {
     try {
-      await navigator.clipboard.writeText(key);
-      if (version === contextVersion) el('notice').textContent = 'Public key copied.';
+      await navigator.clipboard.writeText(field.textContent);
+      if (version === contextVersion) el('notice').textContent = label + ' copied.';
       return;
     } catch { /* Let the operator copy the selected public text in the frame. */ }
   }
   if (version !== contextVersion || !field.isConnected) return;
   const wasHidden = field.hidden;
-  selectPublicKey(field);
+  selectText(field);
   try {
     if (document.execCommand('copy')) {
       window.getSelection().removeAllRanges();
       field.hidden = wasHidden;
-      el('notice').textContent = 'Public key copied.';
+      el('notice').textContent = label + ' copied.';
       return;
     }
   } catch { /* The selected key remains available for manual copying. */ }
-  el('notice').textContent = 'Full public key selected. Use your device’s Copy command.';
+  el('notice').textContent = label + ' selected. Use your device’s Copy command.';
 }
 
 function signerRow(item) {
@@ -435,7 +435,9 @@ function signerRow(item) {
   const name = item.name || 'Unnamed signer';
   const displayKey = key.slice(0, 6) + '…' + key.slice(-6);
   row.querySelector('.signer-name').textContent = name;
-  row.querySelector('.short-key').textContent = displayKey;
+  const address = row.querySelector('.wallet-address');
+  address.textContent = item.address;
+  row.querySelector('.copy-address').onclick = () => copyField(address, 'Wallet address');
   const full = row.querySelector('.full-key');
   full.textContent = key;
   const menu = row.querySelector('details');
@@ -445,8 +447,7 @@ function signerRow(item) {
     menu.open = false;
     trigger.focus({preventScroll: true});
   }
-  row.querySelector('.copy-key').onclick = () => copyPublicKey(key, full);
-  row.querySelector('.copy-full').onclick = () => { closeMenu(); copyPublicKey(key, full); };
+  row.querySelector('.copy-full').onclick = () => { closeMenu(); copyField(full, 'Public key'); };
   const show = row.querySelector('.show-key');
   menu.ontoggle = () => { show.textContent = full.hidden ? 'Show full key' : 'Hide full key'; };
   show.onclick = () => { full.hidden = !full.hidden; closeMenu(); };
@@ -553,6 +554,7 @@ function render(graph) {
   el('load-status').textContent = '';
   const signers = items.filter(item => item.kind === 'public-key' && /^04[0-9a-f]{128}$/.test(item.public_key));
   el('keys').replaceChildren(...signers.map(signerRow));
+  el('signer-table').hidden = signers.length === 0;
   signerCount = wallet.count;
   el('count').hidden = false;
   el('count').textContent = String(signerCount);
@@ -583,6 +585,7 @@ function clearView() {
   el('assignment-swarm').textContent = '';
   clearAssignmentMessages();
   el('keys').replaceChildren();
+  el('signer-table').hidden = true;
   el('actions').hidden = el('pages').hidden = true;
   signerCount = null;
   el('count').hidden = true;

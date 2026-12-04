@@ -61,24 +61,34 @@
         <p id="empty-hint">Generate a key or import one you already have.</p>
         <div id="empty-actions"></div>
       </div>
-      <ul id="keys" aria-label="Signing keys"></ul>
+      <table id="signer-table" aria-label="Signers" hidden>
+        <thead><tr><th scope="col">Name</th><th scope="col">Wallet address</th><th scope="col">Actions</th></tr></thead>
+        <tbody id="keys"></tbody>
+      </table>
       <template id="signer-row">
-        <li class="signer-card">
-          <div class="signer-info">
-            <strong class="signer-name" dir="auto"></strong>
-            <span class="field-label">Public key</span>
-            <div class="key-field"><code class="short-key"></code><button type="button" class="copy-key" aria-label="Copy full public key" title="Copy full public key"><span class="copy-icon" aria-hidden="true"></span></button></div>
-            <code class="full-key" hidden></code>
-          </div>
-          <details class="key-menu" name="signer-actions">
-            <summary title="Signer actions"><span aria-hidden="true">⋯</span></summary>
-            <div class="menu-items">
-              <button type="button" class="show-key">Show full key</button>
-              <button type="button" class="copy-full">Copy full key</button>
-              <button type="button" class="rename-key">Rename</button>
+        <tr>
+          <th scope="row" class="signer-name" dir="auto"></th>
+          <td>
+            <div class="address-field">
+              <code class="wallet-address" tabindex="0"></code>
+              <button type="button" class="copy-address" aria-label="Copy wallet address" title="Copy wallet address"><span class="copy-icon" aria-hidden="true"></span></button>
             </div>
-          </details>
-        </li>
+            <div class="key-details">
+              <span class="field-label">Public key</span>
+              <code class="full-key" hidden></code>
+            </div>
+          </td>
+          <td>
+            <details class="key-menu" name="signer-actions">
+              <summary title="Signer actions"><span aria-hidden="true">⋯</span></summary>
+              <div class="menu-items">
+                <button type="button" class="show-key">Show full key</button>
+                <button type="button" class="copy-full">Copy full public key</button>
+                <button type="button" class="rename-key">Rename</button>
+              </div>
+            </details>
+          </td>
+        </tr>
       </template>
       <nav id="pages" aria-label="Signer pages" hidden>
         <button id="prev" type="button">Previous</button>
@@ -121,7 +131,7 @@
       <ul id="balance-rows" aria-label="Balances by signer and network"></ul>
       <template id="balance-row">
         <li class="balance-card">
-          <div class="balance-owner"><strong class="balance-name" dir="auto"></strong><code class="balance-address"></code></div>
+          <div class="balance-owner"><strong class="balance-name" dir="auto"></strong><code class="balance-address wallet-address" tabindex="0"></code></div>
           <div><span class="field-label">Network</span><span class="balance-network"></span></div>
           <div><span class="field-label">Native balance</span><strong class="balance-value"></strong></div>
           <div class="balance-action"></div>

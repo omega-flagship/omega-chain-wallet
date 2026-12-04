@@ -9,7 +9,7 @@ from threading import Lock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, request_faucet
+from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
 from omega_chain_wallet.networks import NetworkProfile
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
 
@@ -126,7 +126,8 @@ def view(ctx, focus, stage):
         revision += f"/balances-{wallet_revision(root['balances'])}"
     items = [root]
     for key, name in page.entries:
-        items.append({"id": key, "kind": "public-key", "label": name or key, "name": name, "public_key": key})
+        items.append({"id": key, "kind": "public-key", "label": name or key, "name": name,
+                      "public_key": key, "address": native_address(key)})
     return {"title": "ASI:chain Wallet", "revision": revision, "focus": "wallet",
             "items": items, "links": []}
 

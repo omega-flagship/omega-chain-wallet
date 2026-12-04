@@ -100,7 +100,9 @@ class BalanceTests(unittest.TestCase):
         regular = program.view(self.ctx, "page-1", "unfold")
         self.assertNotIn("balances", regular["items"][0])
         self.assertFalse(self.calls)
-        revision = self.view()["revision"]
+        balances = self.view()
+        self.assertEqual(regular["items"][1]["address"], balances["items"][0]["balances"]["rows"][0]["address"])
+        revision = balances["revision"]
         self.amount = "0"
         self.assertNotEqual(self.view()["revision"], revision)
 
