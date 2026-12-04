@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding
 
 import omega_chain_wallet
-from omega_chain_wallet import Wallet, WalletError
+from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletError
 from omega_chain_wallet.cli import _import_pem
 
 
@@ -71,6 +71,183 @@ class WalletTests(unittest.TestCase):
         self.assertFalse(self.master.exists())
         with self.assertRaises(WalletError):
             self.wallet.sign_digest(public, digest)
+
+    def test_signing_uses_current_assignment_and_preserves_contract_constraints(self):
+        from omega_chain_wallet.deploy import prepare_deploy
+        from unittest.mock import Mock
+
+        one, two, host = (self.wallet.generate() for _ in range(3))
+        ctx = SimpleNamespace(swarm_id="alpha", actor={"swarm_id": "alpha", "kind": "mind",
+                                                      "route": "agent", "id": "analyst"})
+        digest = hashlib.sha256(b"bounded deploy").digest()
+
+        def sign(term, *, wallet_public_key=host):
+            return {"deployer": wallet_public_key, "signature": self.wallet.sign_digest(wallet_public_key, digest)}
+
+        writer = Mock()
+        writer.prepare.side_effect = sign
+
+        def verify(expected, **options):
+            signed = prepare_deploy(ctx, writer, "bounded deploy", **options)
+            self.assertEqual(signed["deployer"], expected)
+            self.assertTrue(PublicKey(bytes.fromhex(expected)).verify(signed["signature"], digest, hasher=None))
+
+        def assign(mind, key):
+            self.wallet.assign("alpha", mind, key, revision=self.wallet.assignments("alpha").revision)
+
+        verify(host)
+        writer.prepare.assert_called_once_with("bounded deploy")
+        verify(two, fallback=two)
+        assign(None, one)
+        assign("analyst", two)
+        verify(two, fallback=host, required=two)
+        writer.prepare.reset_mock()
+        with self.assertRaisesRegex(WalletError, "required by this contract"):
+            prepare_deploy(ctx, writer, "bounded deploy", required=one)
+        with self.assertRaisesRegex(WalletError, "installing signer"):
+            prepare_deploy(ctx, writer, "bounded deploy", owner_only=True)
+        writer.prepare.assert_not_called()
+        ctx.actor["id"] = "writer"
+        verify(one)
+        ctx.actor["id"] = "analyst"
+        assign("analyst", None)
+        verify(one)
+        ctx.actor["swarm_id"] = ctx.swarm_id = "beta"
+        verify(host)
+        ctx.actor["swarm_id"] = ctx.swarm_id = "alpha"
+        assign(None, None)
+        verify(host)
+        with self.assertRaisesRegex(WalletError, "host signer"):
+            prepare_deploy(ctx, writer, "bounded deploy", required=two)
+        writer.submit.assert_not_called()
+
+    def test_explicit_no_assignment_precedes_all_fallbacks(self):
+        from unittest.mock import Mock
+        from omega_chain_wallet.deploy import prepare_deploy
+
+        key = self.wallet.generate()
+        ctx = SimpleNamespace(swarm_id="alpha", actor={"swarm_id": "alpha", "kind": "mind",
+                                                      "route": "agent", "id": "trader"})
+        def assign(mind, choice):
+            self.wallet.assign("alpha", mind, choice, revision=self.wallet.assignments("alpha").revision)
+
+        def refused():
+            writer = Mock()
+            for options in ({}, {"required": key, "owner_only": True, "fallback": key}):
+                with self.assertRaisesRegex(WalletError, "No assignment"):
+                    prepare_deploy(ctx, writer, "term", **options)
+            writer.prepare.assert_not_called()
+            writer.submit.assert_not_called()
+
+        assign(None, key)
+        assign("trader", NO_ASSIGNMENT)
+        refused()
+        self.assertEqual(Wallet.from_env().assignments("alpha").minds["trader"], NO_ASSIGNMENT)
+        assign("trader", None)
+        self.assertEqual(self.wallet.signer_for_context(ctx), key)
+        assign(None, NO_ASSIGNMENT)
+        refused()
+        with patch.dict(ctx.actor, {"kind": "person", "route": "operator"}):
+            refused()
+        assign("trader", key)
+        self.assertEqual(self.wallet.signer_for_context(ctx), key)
+        with patch.dict(ctx.actor, {"id": "other"}):
+            refused()
+        self.assertIsNone(self.wallet.assignments("beta").selected("trader"))
+        assign(None, None)
+        self.assertIsNone(self.wallet.assignments("alpha").selected("other"))
+        self.assertEqual(self.wallet.signer_for_context(ctx), key)
+
+    def test_no_assignment_without_any_signers(self):
+        empty = Wallet(self.wallet.vault.parent / "empty", self.wallet.config.parent / "unused")
+        empty.assign("alpha", None, NO_ASSIGNMENT, revision=empty.assignments("alpha").revision,
+                     catalog_revision=empty.signer_page().revision)
+        self.assertFalse(empty.config.exists())
+        empty.initialize()
+        with self.assertRaisesRegex(WalletError, "No assignment"):
+            empty.assignments("alpha").selected("trader")
+        self.assertEqual(empty.public_keys(), [])
+
+    def test_assignment_permissions_scope_and_stale_tabs(self):
+        key = self.wallet.generate()
+        swarm = "alpha"
+        viewer = {"kind": "operator", "local_operator": True, "route": "operator", "swarm_id": swarm}
+        ctx = SimpleNamespace(swarm_id=swarm, swarm={"name": "First"}, viewer=viewer,
+                              actor=dict(viewer, kind="person"), agents=lambda: [{"id": "visible", "name": "Mira"}])
+        def graph():
+            return program.view(ctx, None, "unfold")
+
+        def act(mind, signer, revision, **extra):
+            return program.act(ctx, "assign", [], {"mind": mind, "signer": signer, "base_revision": revision, **extra})
+
+        initial = graph()["revision"]
+        self.assertEqual(act("invisible", key, initial)["status"], "refused")
+        self.assertEqual(act("visible", key, initial, swarm_id="beta")["status"], "refused")
+        self.assertEqual(act("visible", PrivateKey().public_key.format(False).hex(), initial)["status"], "refused")
+        self.wallet.rename(key, "Renamed while open")
+        self.assertEqual(act("", key, initial)["status"], "stale")
+        initial = graph()["revision"]
+        self.assertEqual(act("", key, initial)["status"], "done")
+        self.assertEqual(act("visible", key, initial)["status"], "stale")
+        latest = graph()["revision"]
+        self.assertEqual(act("visible", key, latest)["status"], "done")
+        settings = graph()["items"][0]["assignments"]
+        self.assertEqual((settings["swarm"], settings["default"]), (swarm, key))
+        self.assertEqual(settings["minds"], [{"id": "visible", "name": "Mira", "signer": key, "network": None}])
+        latest = graph()["revision"]
+        ctx.agents = lambda: []
+        self.assertEqual(graph()["items"][0]["assignments"]["minds"], [])
+        self.assertEqual(act("visible", "", latest)["status"], "refused")
+        ctx.actor["swarm_id"] = "beta"
+        self.assertEqual(act("", "", latest)["status"], "refused")
+        ctx.viewer["swarm_id"] = ctx.swarm_id = "beta"
+        self.assertEqual(act("", "", initial)["status"], "stale")
+        ctx.read_only = True
+        self.assertEqual(act("", key, graph()["revision"])["status"], "refused")
+        ctx.read_only = False
+        for field in ("actor", "viewer"):
+            getattr(ctx, field)["local_operator"] = False
+        self.assertNotIn("assignments", graph()["items"][0])
+        self.assertEqual(act("", key, initial)["status"], "refused")
+
+    def test_assignment_storage_and_untrusted_contexts(self):
+        public = self.wallet.generate()
+        settings = self.wallet.assignments("s")
+        self.wallet.assign("s", "m", public, revision=settings.revision)
+        self.assertEqual(Wallet.from_env().assignments("s").selected("m"), public)
+        record, = self.wallet.vault.glob("swarm-*.json")
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(record.read_text()), {"swarm": "s", "default": None, "minds": {"m": public}})
+        context = SimpleNamespace(swarm_id="s", actor={"kind": "mind", "id": "m", "route": "agent", "swarm_id": "s"})
+        for changes in ({"swarm_id": "other"}, {"route": "operator"}, {"id": "../m"}, {"kind": "person"}):
+            with self.subTest(changes=changes), patch.dict(context.actor, changes), self.assertRaises(WalletError):
+                self.wallet.signer_for_context(context)
+        context.read_only = True
+        with self.assertRaises(WalletError):
+            self.wallet.signer_for_context(context)
+        context.read_only = False
+        record.write_text('{"default":null,"swarm":"other","minds":{}}')
+        with self.assertRaises(WalletError):
+            self.wallet.signer_for_context(context)
+        record.chmod(0o644)
+        with self.assertRaises(WalletError):
+            self.wallet.assignments("s")
+
+    def test_assignment_view_names_off_page_signers_for_visible_minds_only(self):
+        keys = sorted(self.wallet.generate("Named wallet") for _ in range(35))
+        default, trader, hidden = keys[-3:]
+        for mind, public in [(None, default), ("visible", trader), ("private", hidden)]:
+            self.wallet.assign("swarm", mind, public, revision=self.wallet.assignments("swarm").revision)
+        ctx = SimpleNamespace(swarm_id="swarm", swarm={"name": "Solo"},
+                              viewer={"kind": "operator", "route": "operator", "local_operator": True, "swarm_id": "swarm"},
+                              agents=lambda: [{"id": "visible", "name": "High-Frequency Trader"}])
+        self.wallet.rename(trader, "Trader")
+        with patch.object(omega_chain_wallet, "_read_name", wraps=omega_chain_wallet._read_name) as reads:
+            graph = program.view(ctx, None, "unfold")
+        self.assertEqual(len(graph["items"]), 33)
+        self.assertEqual(graph["items"][0]["assignments"]["signer_names"], {default: "Named wallet", trader: "Trader"})
+        self.assertNotIn(hidden, [call.args[1] for call in reads.call_args_list])
+        self.assertNotIn(hidden, json.dumps(graph))
 
     def test_authenticates_record_identity_and_refuses_wrong_master_or_corrupt_duplicate(self):
         secret = PrivateKey().secret
