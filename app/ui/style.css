@@ -133,6 +133,24 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
   #assignment-table button { padding: 0 8px; font-size: 12px; }
 }
 
+#balance-rows { display: grid; gap: 8px; }
+.balance-card { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) 108px; align-items: center; gap: 12px; padding: 16px 20px; border: 1px solid var(--faint-line); border-radius: 20px; background: var(--panel); overflow-wrap: anywhere; }
+.balance-address { display: block; margin-top: 4px; }
+.balance-card .field-label { margin: 0 0 3px; }
+.balance-value { font-variant-numeric: tabular-nums; }
+#balance-pages { margin: 0 0 12px; }
+.balance-action { text-align: end; }
+.balance-action button { min-height: 36px; }
+#balance-status, .balance-action small { color: var(--muted); }
+#balance-status, #balance-feedback { margin: 0 0 12px; overflow-wrap: anywhere; }
+#balance-feedback[data-error] { color: var(--error); }
+#balance-feedback code { display: block; }
+@media (max-width: 700px) {
+  .balance-card { grid-template-columns: repeat(2, minmax(0,1fr)); padding: 14px; }
+  .balance-owner { grid-column: 1 / -1; }
+  .balance-action { grid-column: 1 / -1; text-align: start; }
+}
+
 /* Inter Latin variable font, distributed by Google Fonts for offline use in this app.
 Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
 

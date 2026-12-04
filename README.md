@@ -18,6 +18,14 @@ In **Networks**, the local operator can see the Hive service’s configured chai
 
 Network profiles are shared across swarms. Editing a profile applies to its assignments on their next use. Remove an unused profile from the list. Click **Edit** on any network row to change its name or connection settings. The **Wallet default** row starts with the Hive service’s connection. Editing only its name keeps it connected to the Hive service. Saving different connection settings changes the default used by wallet-backed actions across swarms. To follow the Hive service again, click **Edit → Use Hive settings → Save network**.
 
+## Native balances and the testnet faucet
+
+Open **Apps → ASI:chain Wallet → Native Balances** as the local Hive operator. Each row shows a signer's ASI address and its native balance on a configured network. Use **Refresh** to read current balances. Larger wallets have multiple pages. The host checks the observer's network and shard, reads its published token precision, and queries `/api/balance/<address>`. If the observer omits token precision, the wallet shows exact atomic units. An unreachable observer produces an error on its own rows.
+
+**Faucet** requests test ASI for the address in a public testnet row. The host submits the request and shows the returned deploy ID. Refresh after finalization to see the new balance. Local networks have no testnet faucet.
+
+Set `TESTNET_FAUCET_URL`, `TESTNET_FAUCET_USER`, and `TESTNET_FAUCET_PASS` on the Hive service or in the wallet source checkout's ignored `.env` when installed in editable mode. Service environment variables take precedence. Set the URL to the HTTPS faucet site or its API base (for example, `https://faucet.testnet.asichain.io` or `https://faucet.testnet.asichain.io/api`). The wallet uses HTTP Basic authentication on the host. A faucet request sends only the signer's derived public address to the configured faucet.
+
 ## Choose a signer and network for a swarm or mind
 
 Open **Apps → ASI:chain Wallet → Assignments** as the local Hive operator. Switch swarms using **Ω → Works in**. In **Current assignments**, click **Assign** on the **Swarm default** row or the row for a mind. Choose the signer and network in the dialog, then click **Save assignment**. **Cancel** or **Escape** discards your edits.

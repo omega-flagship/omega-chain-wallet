@@ -4,6 +4,8 @@ const NO_ASSIGNMENT = 'none';
 let sequence = 0;
 let pending;
 let page = 1;
+let balancePage = 1;
+let balancePages = 1;
 let revision;
 let recipient;
 let mode;
@@ -39,6 +41,8 @@ function setBusy(value) {
   busy = value;
   for (const button of document.querySelectorAll('button, input, select')) button.disabled = value;
   el('assignment-save').disabled = value || !assignmentChanged();
+  el('balance-prev').disabled = value || balancePage <= 1;
+  el('balance-next').disabled = value || balancePage >= balancePages;
   el('prev').disabled = value || page <= 1;
   el('next').disabled = value || page >= Number(el('pages').dataset.total);
   el('import').disabled = value || !globalThis.crypto?.subtle;
@@ -460,6 +464,80 @@ document.addEventListener('click', event => {
   if (menu && !menu.contains(event.target)) menu.open = false;
 });
 
+function formatBalance(amount, decimals) {
+  if (!Number.isInteger(decimals)) return amount + ' atomic units';
+  const digits = amount.padStart(decimals + 1, '0');
+  if (decimals === 0) return digits + ' ASI';
+  const fraction = digits.slice(-decimals).replace(/0+$/, '');
+  return digits.slice(0, -decimals) + (fraction ? '.' + fraction : '') + ' ASI';
+}
+
+function renderBalances(data, allowed) {
+  const list = el('balance-rows');
+  list.replaceChildren();
+  el('balance-pages').hidden = !data || data.pages <= 1;
+  if (!data) {
+    el('balance-status').textContent = allowed ? '' : 'Sign in as the Hive local operator to view network balances.';
+    return;
+  }
+  balancePage = data.number;
+  balancePages = data.pages;
+  el('balance-page').textContent = 'Page ' + balancePage + ' of ' + balancePages;
+  el('balance-status').textContent = data.total ? '' : 'Generate or import a signer to see its native balances.';
+  for (const balance of data.rows) {
+    const row = el('balance-row').content.firstElementChild.cloneNode(true);
+    row.querySelector('.balance-name').textContent = balance.name || shortKey(balance.key);
+    row.querySelector('.balance-address').textContent = balance.address;
+    row.querySelector('.balance-network').textContent = networkName(balance.network);
+    row.querySelector('.balance-value').textContent = balance.error || formatBalance(balance.amount, balance.decimals);
+    const action = row.querySelector('.balance-action');
+    if (balance.faucet) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Faucet';
+      button.setAttribute('aria-label', 'Request testnet ASI for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
+      button.onclick = () => claimFaucet(balance);
+      action.append(button);
+    } else {
+      const hint = document.createElement('small');
+      hint.textContent = balance.faucet_hint;
+      action.append(hint);
+    }
+    list.append(row);
+  }
+}
+
+async function claimFaucet(balance) {
+  if (busy || !revision) return;
+  const version = contextVersion;
+  const feedback = el('balance-feedback');
+  const label = balance.name || shortKey(balance.key);
+  feedback.textContent = 'Requesting testnet ASI for ' + label + '…';
+  feedback.removeAttribute('data-error');
+  setBusy(true);
+  try {
+    const result = await request('act', {action: 'request-faucet', items: [],
+      params: {profile: balance.network, signer: balance.key}, base_revision: revision});
+    if (version !== contextVersion) return;
+    if (result?.status !== 'done') throw new Error(result?.message || 'Check the balance before requesting again.');
+    feedback.textContent = 'Faucet request submitted for ' + label + '. Refresh after finalization. Deploy ID';
+    const id = document.createElement('code');
+    id.textContent = result.detail.deploy_id;
+    feedback.append(id);
+  } catch (error) {
+    if (version === contextVersion) {
+      feedback.dataset.error = '';
+      feedback.textContent = error.message + (error.message.startsWith('The host') ? ' Check the balance before requesting again.' : '');
+    }
+  } finally {
+    if (version === contextVersion) setBusy(false);
+  }
+}
+
+function currentFocus() {
+  return el('panel-balances').hidden ? 'page-' + page : 'balances-' + balancePage;
+}
+
 function render(graph) {
   const items = graph?.items || [];
   const wallet = items.find(item => item.kind === 'wallet');
@@ -470,6 +548,7 @@ function render(graph) {
   el('actions').hidden = !recipient;
   hostNetwork = wallet.host_network;
   renderNetworks(wallet.networks);
+  renderBalances(wallet.balances, Boolean(wallet.networks));
   renderAssignments(wallet, items);
   el('load-status').textContent = '';
   const signers = items.filter(item => item.kind === 'public-key' && /^04[0-9a-f]{128}$/.test(item.public_key));
@@ -494,6 +573,8 @@ function clearView() {
   networks = [];
   hostNetwork = null;
   el('networks').replaceChildren();
+  el('balance-rows').replaceChildren();
+  el('balance-pages').hidden = true;
   closeNetworkEditor();
   clearNetworkMessages();
   el('assignment-network').replaceChildren();
@@ -513,6 +594,11 @@ async function load(focus) {
   const version = contextVersion;
   closeEditor();
   closeNetworkEditor();
+  if (focus?.startsWith('balances-')) {
+    el('balance-status').textContent = 'Reading native balances…';
+    el('balance-rows').replaceChildren();
+    el('balance-pages').hidden = true;
+  }
   setBusy(true);
   try {
     const graph = await request('view', {focus, stage: 'unfold'});
@@ -674,7 +760,9 @@ window.addEventListener('message', event => {
     el('load-error').hidden = true;
     el('notice').textContent = '';
     el('load-status').textContent = 'Loading wallet…';
-    load('page-1');
+    page = balancePage = balancePages = 1;
+    el('balance-feedback').textContent = '';
+    load(currentFocus());
     return;
   }
   if (msg.type !== 'app-reply' || !pending || msg.id !== pending.id) return;
@@ -697,10 +785,11 @@ function selectTab(tab) {
     el(item.getAttribute('aria-controls')).hidden = !active;
   }
   el('page-title').textContent = {
-    'tab-signers': 'Signing keys', 'tab-networks': 'ASI:chain networks', 'tab-assignments': 'Wallet assignments',
+    'tab-signers': 'Signing keys', 'tab-networks': 'ASI:chain networks', 'tab-balances': 'Native Balances', 'tab-assignments': 'Wallet assignments',
   }[tab.id];
   el('algorithm').hidden = tab.id !== 'tab-signers';
   tab.focus();
+  if (tab.id === 'tab-balances' && recipient) load('balances-' + balancePage);
 }
 for (const [index, tab] of tabs.entries()) {
   tab.onclick = () => selectTab(tab);
@@ -735,8 +824,10 @@ el('network-editor').onkeydown = event => {
   if (event.key === 'Escape') el('cancel-network').click();
   if (event.key === 'Enter' && event.target.matches('input')) el('save-network').click();
 };
-el('refresh').onclick = () => { clearNetworkMessages(); clearAssignmentMessages(); el('notice').textContent = ''; load('page-' + page); };
-el('retry').onclick = () => load('page-' + page);
+el('refresh').onclick = () => { clearNetworkMessages(); clearAssignmentMessages(); el('notice').textContent = ''; load(currentFocus()); };
+el('retry').onclick = () => load(currentFocus());
+el('balance-prev').onclick = () => load('balances-' + (balancePage - 1));
+el('balance-next').onclick = () => load('balances-' + (balancePage + 1));
 window.setInterval(showFreshness, 5000);
 el('prev').onclick = () => load('page-' + (page - 1));
 el('next').onclick = () => load('page-' + (page + 1));

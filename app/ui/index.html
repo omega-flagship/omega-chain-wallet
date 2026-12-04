@@ -14,6 +14,7 @@
     <div role="tablist" aria-label="ASI:chain Wallet">
       <button role="tab" id="tab-signers" aria-selected="true" aria-controls="panel-signers">Signers</button>
       <button role="tab" id="tab-networks" aria-selected="false" aria-controls="panel-networks" tabindex="-1">Networks</button>
+      <button role="tab" id="tab-balances" aria-selected="false" aria-controls="panel-balances" tabindex="-1">Native Balances</button>
       <button role="tab" id="tab-assignments" aria-selected="false" aria-controls="panel-assignments" tabindex="-1">Assignments</button>
     </div>
     <div class="page-header">
@@ -109,6 +110,23 @@
         <div class="list-heading"><h3>Networks</h3><span id="network-count" class="chip"></span></div>
         <ul id="networks" aria-label="Network configurations"></ul>
       </div>
+    </section>
+    <section role="tabpanel" id="panel-balances" aria-labelledby="tab-balances" hidden>
+      <p id="balance-status" role="status"></p>
+      <p id="balance-feedback" role="status"></p>
+      <nav id="balance-pages" aria-label="Balance pages" hidden>
+        <button type="button" id="balance-prev">Previous</button><span id="balance-page"></span>
+        <button type="button" id="balance-next">Next</button>
+      </nav>
+      <ul id="balance-rows" aria-label="Balances by signer and network"></ul>
+      <template id="balance-row">
+        <li class="balance-card">
+          <div class="balance-owner"><strong class="balance-name" dir="auto"></strong><code class="balance-address"></code></div>
+          <div><span class="field-label">Network</span><span class="balance-network"></span></div>
+          <div><span class="field-label">Native balance</span><strong class="balance-value"></strong></div>
+          <div class="balance-action"></div>
+        </li>
+      </template>
     </section>
     <section role="tabpanel" id="panel-assignments" aria-labelledby="tab-assignments" hidden>
       <p id="assignment-access" hidden>Open ASI:chain Wallet in a swarm as the Hive local operator to manage assignments.</p>

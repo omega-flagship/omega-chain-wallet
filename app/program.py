@@ -9,6 +9,7 @@ from threading import Lock
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, request_faucet
 from omega_chain_wallet.networks import NetworkProfile
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
 
@@ -39,6 +40,8 @@ def describe():
                             "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL"}},
                 {"id": "remove-network", "label": "Remove network", "applies_to": [],
                  "params": {"profile": "Unused saved network"}},
+                {"id": "request-faucet", "label": "Request testnet ASI", "applies_to": [],
+                 "params": {"profile": "ASI public testnet network", "signer": "Registered public key"}},
                 {"id": "assign", "label": "Set wallet assignment", "applies_to": [],
                  "params": {"mind": "Target mind in this swarm, or empty for the swarm default",
                             "network": "Saved network, or empty to inherit",
@@ -68,6 +71,7 @@ def _off_loop(fn):
 @_off_loop
 def view(ctx, focus, stage):
     match = re.fullmatch(r"page-([1-9][0-9]{0,8})", focus or "")
+    balances = re.fullmatch(r"balances-([1-9][0-9]{0,8})", focus or "")
     viewer = getattr(ctx, "viewer", None)
     swarm = getattr(ctx, "swarm_id", None)
     assignments = None
@@ -89,7 +93,12 @@ def view(ctx, focus, stage):
             if settings.default:
                 named_keys.add(settings.default)
             named_keys.discard(NO_ASSIGNMENT)
-        page = wallet.signer_page(int(match[1]) if match else 1, focus=None if match else focus, named_keys=named_keys)
+        number = int(match[1]) if match else 1
+        if balances and profiles:
+            # Eight-row batches always fit inside one 32-signer catalog page.
+            number = (int(balances[1]) - 1) * BATCH // (SIGNERS_PER_PAGE * len(profiles)) + 1
+        page = wallet.signer_page(number, size=SIGNERS_PER_PAGE, focus=None if match or balances else focus,
+                                  named_keys=named_keys)
     except (WalletError, OSError, RuntimeError) as exc:
         summary = str(exc) if isinstance(exc, WalletError) else "The host could not read the public key list."
         return {"title": "ASI:chain Wallet", "revision": "unavailable", "focus": "wallet",
@@ -107,10 +116,14 @@ def view(ctx, focus, stage):
         root["host_network"] = host_network
         root["networks"] = [{"id": key, **profile.fields()} for key, profile in profiles.items()]
         revision += f"/{network_revision(profiles)}"
+        if balances:
+            root["balances"] = balance_page(page, profiles, int(balances[1]))
     if assignments is not None:
         assignments["signer_names"] = page.extra_names
         root["assignments"] = assignments
         revision += f"/{settings.revision}/{wallet_revision(assignments)[:20]}"
+    if "balances" in root:
+        revision += f"/balances-{wallet_revision(root['balances'])}"
     items = [root]
     for key, name in page.entries:
         items.append({"id": key, "kind": "public-key", "label": name or key, "name": name, "public_key": key})
@@ -133,7 +146,7 @@ def act(ctx, action, items, params):
     if not _operator(getattr(ctx, "actor", None), "person") or getattr(ctx, "read_only", False):
         return {"status": "refused", "message": "Only the Hive local operator can manage this wallet."}
     revision = params.get("base_revision")
-    pattern = r"([0-9a-f]{64})/[1-9][0-9]*(?:/([0-9a-f]{64})(?:/([0-9a-f]{64})/[0-9a-f]{20})?)?"
+    pattern = r"([0-9a-f]{64})/[1-9][0-9]*(?:/([0-9a-f]{64})(?:/([0-9a-f]{64})/[0-9a-f]{20})?)?(?:/balances-[0-9a-f]{64})?"
     match = re.fullmatch(pattern, revision) if isinstance(revision, str) else None
     if not match:
         return {"status": "stale", "message": "Refresh the wallet before editing signers."}
@@ -142,6 +155,22 @@ def act(ctx, action, items, params):
     detail = {}
     try:
         wallet = Wallet.from_env()
+        if action == "request-faucet" and not items:
+            if set(params) != {"base_revision", "profile", "signer"}:
+                raise WalletError("Choose a saved signer and testnet network.")
+            profiles = wallet.networks()
+            key = params["signer"]
+            if not isinstance(key, str) or not re.fullmatch(r"04[0-9a-f]{128}", key):
+                raise WalletError("Choose a registered signer.")
+            page = wallet.signer_page(focus=key)
+            if revision != page.revision or match[2] != network_revision(profiles):
+                raise WalletChanged("The signer or network list changed. Refresh balances before requesting funds.")
+            if key not in dict(page.entries):
+                raise WalletError("Choose a registered signer.")
+            profile = params["profile"]
+            if not isinstance(profile, str) or profile not in profiles:
+                raise WalletError("Choose a saved network.")
+            return {"status": "done", "detail": {"deploy_id": request_faucet(profiles[profile], key)}}
         if action in ("save-network", "remove-network") and not items:
             if not match[2]:
                 raise WalletChanged("Refresh the network list before editing.")
