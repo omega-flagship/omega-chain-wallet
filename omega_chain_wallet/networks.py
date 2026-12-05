@@ -8,11 +8,12 @@ from urllib.parse import urlsplit
 from .validation import WalletError, _name
 
 HOST = "host"
+PERSONAL_PREFIX = "personal-"
 PUBLIC_RPC = "https://rpc.testnet.asichain.io"
 
 
 def profile_id(value):
-    if value != HOST and not (isinstance(value, str) and re.fullmatch(r"net-[0-9a-f]{24}", value)):
+    if value != HOST and not (isinstance(value, str) and re.fullmatch(r"(?:net|personal)-[0-9a-f]{24}", value)):
         raise WalletError("Choose a saved network.")
     return value
 
@@ -71,3 +72,25 @@ class NetworkProfile:
 
     def fields(self):
         return asdict(self)
+
+
+def check_personal_connection(profile, profiles):
+    """Member-supplied URLs are contacted by the Hive host, including loopback URLs."""
+    if profile.observer == PUBLIC_RPC:  # parse() already validated the validator and shard.
+        return
+    pair = (profile.observer, profile.validator)
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        if pair == (f"http://{host}:40453", f"http://{host}:40413"):
+            return
+    if any(pair == (p.observer, p.validator) for key, p in profiles.items() if not key.startswith(PERSONAL_PREFIX)):
+        return
+    raise WalletError("Use the local shard preset, the ASI public testnet, or a connection configured by the Hive operator.")
+
+
+def resolve_network(profiles, key):
+    profile = profiles.get(profile_id(key))
+    if profile is None:
+        raise WalletError("Choose a saved network.")
+    if key.startswith(PERSONAL_PREFIX):
+        check_personal_connection(profile, profiles)
+    return profile

@@ -12,7 +12,7 @@ from Crypto.Hash import keccak
 from dotenv import dotenv_values
 import httpx
 
-from .networks import PUBLIC_RPC
+from .networks import PUBLIC_RPC, resolve_network
 from .validation import WalletError
 
 # A balance batch divides a signer catalog page evenly for any network count.
@@ -144,16 +144,22 @@ def balance_page(page, profiles, requested):
         configured = _faucet_settings() is not None
         grouped = {}
         for row in rows:
-            grouped.setdefault(profiles[row["network"]].observer, []).append(row)
-        with httpx.Client(timeout=3.0, trust_env=False) as client, ThreadPoolExecutor(max_workers=len(grouped)) as pool:
-            reads = [pool.submit(_read_observer, client, observer, batch, profiles, configured)
-                     for observer, batch in grouped.items()]
-            for read in reads:
-                read.result()
+            try:
+                profile = resolve_network(profiles, row["network"])
+            except WalletError as exc:
+                row.update(error=str(exc), faucet_hint="Connection unavailable")
+                continue
+            grouped.setdefault(profile.observer, []).append(row)
+        if grouped:
+            with httpx.Client(timeout=3.0, trust_env=False) as client, ThreadPoolExecutor(max_workers=len(grouped)) as pool:
+                reads = [pool.submit(_read_observer, client, observer, batch, profiles, configured)
+                         for observer, batch in grouped.items()]
+                for read in reads:
+                    read.result()
     return {"number": number, "pages": pages, "total": total, "rows": rows}
 
 
-def request_faucet(profile, key):
+def request_faucet(profile, key, *, principal=None):
     settings = _faucet_settings()
     if not public_testnet(profile) or settings is None:
         raise WalletError("Configure the testnet faucet on the host and select an ASI public testnet profile.")
@@ -169,9 +175,10 @@ def request_faucet(profile, key):
         with _claim_lock:
             for recipient in [k for k, until in _claims.items() if until <= now]:
                 del _claims[recipient]
-            if address in _claims:
+            limits = (address, principal) if principal else (address,)
+            if any(recipient in _claims for recipient in limits):
                 raise WalletError("A request was made recently. Refresh the balance before requesting again.")
-            _claims[address] = now + 60
+            _claims.update(dict.fromkeys(limits, now + 60))
         try:
             response = client.post(base + "/transfer", auth=httpx.BasicAuth(user, password),
                                    json={"to_address": address})

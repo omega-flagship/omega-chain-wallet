@@ -53,7 +53,7 @@ function renderSignerTools() {
   const empty = signerCount === 0 && !mode;
   el('empty-state').hidden = !empty;
   el('empty-hint').textContent = recipient ? 'Generate a key or import one you already have.' :
-    'The Hive local operator can add a signer.';
+    'Sign in to add a signer.';
   const location = el(empty ? 'empty-actions' : 'signer-tools');
   if (el('actions').parentElement !== location) location.append(el('actions'));
 }
@@ -115,8 +115,10 @@ function assignedNetwork() {
 }
 
 function assignmentChanged() {
-  return editingMind !== null && assignments && (el('assignment-signer').value !== assignedSigner() ||
-    el('assignment-network').value !== assignedNetwork());
+  const signer = el('assignment-signer');
+  return editingMind !== null && assignments && signer.selectedOptions.length > 0 &&
+    !signer.selectedOptions[0].disabled &&
+    (signer.value !== assignedSigner() || el('assignment-network').value !== assignedNetwork());
 }
 
 function networkName(key) {
@@ -156,7 +158,8 @@ function renderAssignmentTable() {
     if (key === NO_ASSIGNMENT) {
       wallet.textContent = 'No assignment';
     } else if (key) {
-      wallet.textContent = signerName(key) || 'Unnamed signer';
+      const known = pageSigners.has(key) || Object.hasOwn(assignments.signer_names, key);
+      wallet.textContent = signerName(key) || (known ? 'Unnamed signer' : 'Assigned signer');
       const publicKey = document.createElement('small');
       publicKey.textContent = shortKey(key);
       publicKey.title = key;
@@ -178,7 +181,7 @@ function renderAssignmentTable() {
     assign.setAttribute('aria-label', 'Assign to ' + label);
     assign.setAttribute('aria-haspopup', 'dialog');
     assign.onclick = () => openAssignment(mindId, label);
-    action.append(assign);
+    if (mindId || assignments.can_edit_default) action.append(assign);
     row.append(subject, wallet, network, action);
     rows.append(row);
   }
@@ -193,7 +196,7 @@ function renderAssignmentTable() {
 }
 
 function openAssignment(mindId, label) {
-  if (busy || !assignments) return;
+  if (busy || !assignments || (!mindId && !assignments.can_edit_default)) return;
   editingMind = mindId;
   clearAssignmentMessages();
   el('assignment-title').textContent = 'Assign to ' + label;
@@ -227,15 +230,24 @@ function renderAssignmentChoices() {
   const current = assignedSigner();
   const inherit = assignments.default ? signerLabel(assignments.default) : 'app fallback';
   const emptyLabel = editingMind ? 'Use swarm default · ' + inherit : 'Use app fallback';
-  select.replaceChildren(new Option(emptyLabel, ''), new Option('No assignment', NO_ASSIGNMENT));
+  const empty = new Option(assignments.can_edit_default ? emptyLabel : 'Choose your signer', '');
+  empty.disabled = !assignments.can_edit_default;
+  select.replaceChildren(empty, new Option('No assignment', NO_ASSIGNMENT));
   const keys = new Set(pageSigners.keys());
-  if (current && current !== NO_ASSIGNMENT) keys.add(current);
+  if (current && Object.hasOwn(assignments.signer_names || {}, current)) keys.add(current);
   for (const key of keys) {
     const option = new Option(signerLabel(key), key);
     option.title = key;
     select.add(option);
   }
-  select.value = current;
+  if (current && current !== NO_ASSIGNMENT && !keys.has(current)) {
+    const replace = new Option('Choose a signer to replace this assignment', '');
+    replace.disabled = true;
+    select.add(replace, 0);
+    select.selectedIndex = 0;
+  } else {
+    select.value = current;
+  }
   const mind = editingMind;
   const network = el('assignment-network');
   const fallback = mind ? 'Use swarm default · ' + networkName(assignments.network) : 'Use wallet default · ' + networkName();
@@ -256,6 +268,9 @@ function renderAssignments(wallet, items) {
   assignments = wallet.assignments;
   el('assignments').hidden = !assignments;
   el('assignment-access').hidden = Boolean(assignments);
+  el('assignment-access').textContent = wallet.personal_wallet
+    ? 'Open a swarm you own to assign your signer to a mind.'
+    : 'Open the wallet in a swarm to view its assignments.';
   if (!assignments) return;
   pageSigners = new Map(items.filter(i => i.kind === 'public-key').map(i => [i.public_key, i.name]));
   el('assignment-swarm').textContent = 'Swarm · ' + assignments.name;
@@ -291,11 +306,11 @@ function applyPreset() {
 }
 
 function editNetwork(profile) {
-  if (busy) return;
+  if (busy || !networks.length || (profile && !profile.editable)) return;
   closeNetworkEditor();
   clearNetworkMessages();
   editingProfile = profile?.id || null;
-  el('network-title').textContent = profile ? 'Edit network' : 'Add network';
+  el('network-title').textContent = profile ? 'Edit network' : hostNetwork ? 'Add network' : 'Add personal network';
   el('preset-label').hidden = Boolean(profile);
   el('network-edit-hint').hidden = !profile;
   el('network-edit-hint').textContent = profile?.id === 'host'
@@ -314,6 +329,9 @@ function renderNetworks(profiles) {
   el('network-count').textContent = String(networks.length);
   el('network-access').hidden = Boolean(profiles);
   el('network-controls').hidden = !profiles;
+  el('network-endpoint-hint').textContent = hostNetwork
+    ? 'Use local HTTP node endpoints or the ASI public testnet RPC and validator.'
+    : 'Use a preset or a local observer and validator pair configured by the Hive operator.';
   const list = el('networks');
   list.replaceChildren();
   for (const profile of networks) {
@@ -323,40 +341,43 @@ function renderNetworks(profiles) {
     const title = document.createElement('strong');
     title.textContent = profile.name;
     head.append(title);
-    if (profile.id === 'host') {
+    if (profile.id === 'host' || !hostNetwork) {
       const note = document.createElement('small');
-      note.textContent = ' · Wallet default';
+      note.textContent = profile.id === 'host' ? ' · Wallet default' : profile.editable ? ' · Personal' : ' · Shared';
       title.append(note);
     }
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    const edit = document.createElement('button');
-    edit.id = 'edit-network-' + profile.id;
-    edit.textContent = 'Edit';
-    edit.setAttribute('aria-label', 'Edit ' + profile.name);
-    edit.onclick = () => editNetwork(profile);
-    actions.append(edit);
-    if (profile.id !== 'host') {
-      const remove = document.createElement('button');
-      remove.textContent = 'Remove';
-      remove.onclick = () => {
-        closeNetworkEditor();
-        clearNetworkMessages();
-        const confirm = document.createElement('button');
-        const cancel = document.createElement('button');
-        confirm.textContent = 'Confirm removal';
-        cancel.textContent = 'Cancel';
-        confirm.onclick = () => changeNetwork('remove-network', {profile: profile.id});
-        cancel.onclick = () => { actions.replaceChildren(edit, remove); remove.focus(); };
-        actions.replaceChildren(confirm, cancel);
-        cancel.focus();
-      };
-      actions.append(remove);
+    if (profile.editable) {
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const edit = document.createElement('button');
+      edit.id = 'edit-network-' + profile.id;
+      edit.textContent = 'Edit';
+      edit.setAttribute('aria-label', 'Edit ' + profile.name);
+      edit.onclick = () => editNetwork(profile);
+      actions.append(edit);
+      if (profile.id !== 'host') {
+        const remove = document.createElement('button');
+        remove.textContent = 'Remove';
+        remove.onclick = () => {
+          closeNetworkEditor();
+          clearNetworkMessages();
+          const confirm = document.createElement('button');
+          const cancel = document.createElement('button');
+          confirm.textContent = 'Confirm removal';
+          cancel.textContent = 'Cancel';
+          confirm.onclick = () => changeNetwork('remove-network', {profile: profile.id});
+          cancel.onclick = () => { actions.replaceChildren(edit, remove); remove.focus(); };
+          actions.replaceChildren(confirm, cancel);
+          cancel.focus();
+        };
+        actions.append(remove);
+      }
+      head.append(actions);
     }
-    head.append(actions);
     const details = document.createElement('dl');
     for (const [label, value] of [['Chain / shard', profile.chain + ' / ' + profile.shard],
       ['Observer', profile.observer], ['Validator', profile.validator]]) {
+      if (value === undefined) continue;
       const key = document.createElement('dt');
       const detail = document.createElement('dd');
       key.textContent = label;
@@ -478,7 +499,7 @@ function renderBalances(data, allowed) {
   list.replaceChildren();
   el('balance-pages').hidden = !data || data.pages <= 1;
   if (!data) {
-    el('balance-status').textContent = allowed ? '' : 'Sign in as the Hive local operator to view network balances.';
+    el('balance-status').textContent = allowed ? '' : 'Sign in to view your balances.';
     return;
   }
   balancePage = data.number;
@@ -546,6 +567,7 @@ function render(graph) {
   page = wallet.page;
   revision = graph.revision;
   recipient = wallet.import_recipient;
+  el('signers-heading').textContent = wallet.personal_wallet ? 'My signers' : 'Signers';
   el('actions').hidden = !recipient;
   hostNetwork = wallet.host_network;
   renderNetworks(wallet.networks);
