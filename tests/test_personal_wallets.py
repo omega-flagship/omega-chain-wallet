@@ -212,6 +212,29 @@ class PersonalWalletTests(unittest.TestCase):
             saved = self.host.assignments(swarm)
             self.assertEqual((saved.minds.get("trader"), saved.mind_networks), (NO_ASSIGNMENT, {}))
 
+    def test_unreadable_swarm_file_saves_no_detach(self):
+        import omega_chain_wallet as wallet_module
+        fields = dict(name="Research", chain="ASItestnet", shard="testnet",
+                      observer=PUBLIC_RPC, validator=PUBLIC_RPC + "/validator")
+        key = act(self.alice, "save-network", **fields)["detail"]["profile"]
+        self.assertEqual(act(self.alice, "assign", mind="trader", signer=self.key, network=key)["status"], "done")
+        depart(self.alice)
+        keys = os.environ["OMEGA_CHAIN_WALLET_DIR"]
+        alpha, broken = wallet_module._assignment_file("alpha"), wallet_module._assignment_file("beta")
+        descriptor = os.open(os.path.join(keys, broken), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(b"{not json")
+        listdir = os.listdir
+        # The open swarm's file is read first, so a detach would already be in hand when the broken file is reached.
+        first = lambda path: sorted(listdir(path), key=lambda name: (name != alpha, name))
+        with patch.object(wallet_module.os, "listdir", first):
+            result = act(self.alice, "remove-network", profile=key)
+        self.assertEqual(result["status"], "refused")
+        self.assertNotIn("detail", result)  # Nothing was saved, so the page stays current.
+        saved = self.host.assignments("alpha")
+        self.assertEqual((saved.minds, saved.mind_networks), ({"trader": self.key}, {"trader": key}))
+        self.assertIn(key, Wallet.from_env(principal="user:alice").networks())
+
     def test_hidden_live_mind_still_blocks_removal(self):
         fields = dict(name="Research", chain="ASItestnet", shard="testnet",
                       observer=PUBLIC_RPC, validator=PUBLIC_RPC + "/validator")

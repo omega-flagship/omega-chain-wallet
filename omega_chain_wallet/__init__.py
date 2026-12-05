@@ -562,23 +562,24 @@ class Wallet:
             profiles = _networks(vault, self.owner)
             if revision != network_revision(profiles) or key not in profiles:
                 raise WalletChanged("Networks changed. Refresh and try again.")
+            # Read every swarm file before saving anything: an unreadable one refuses with nothing changed.
+            swarms = [_read_assignments(vault, filename) for filename in sorted(os.listdir(vault))
+                      if re.fullmatch(r"swarm-[0-9a-f]{64}\.json", filename)]
             detached = False
             assigned = False
-            for filename in os.listdir(vault):
-                if re.fullmatch(r"swarm-[0-9a-f]{64}\.json", filename):
-                    settings = _read_assignments(vault, filename)
-                    if filename == stale_file:
-                        stale = [m for m, n in settings.mind_networks.items() if n == key and m not in members
-                                 and (settings.minds.get(m) in (None, NO_ASSIGNMENT)
-                                      or _key_owner(vault, settings.minds[m]) == self.owner)]
-                        for mind in stale:
-                            del settings.mind_networks[mind]
-                            settings.minds[mind] = NO_ASSIGNMENT
-                        if stale:
-                            _write_assignments(vault, settings)
-                            detached = True
-                    if key == settings.network or key in settings.mind_networks.values():
-                        assigned = True
+            for settings in swarms:
+                if _assignment_file(settings.swarm) == stale_file:
+                    stale = [m for m, n in settings.mind_networks.items() if n == key and m not in members
+                             and (settings.minds.get(m) in (None, NO_ASSIGNMENT)
+                                  or _key_owner(vault, settings.minds[m]) == self.owner)]
+                    for mind in stale:
+                        del settings.mind_networks[mind]
+                        settings.minds[mind] = NO_ASSIGNMENT
+                    if stale:
+                        _write_assignments(vault, settings)
+                        detached = True
+                if key == settings.network or key in settings.mind_networks.values():
+                    assigned = True
             if assigned:
                 if detached:
                     raise WalletPartlyChanged("Minds that left this swarm no longer use this network, but it is still "
