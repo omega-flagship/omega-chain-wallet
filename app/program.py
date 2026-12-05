@@ -213,7 +213,10 @@ def act(ctx, action, items, params):
                 stale = {}
                 if principal and swarm and ctx.actor.get("swarm_id") == swarm and _owns_swarm(ctx, principal):
                     # The owner can detach references to their own profile from minds no longer in this swarm.
-                    stale = {"swarm": swarm, "visible_minds": [m["id"] for m in ctx.agents()]}
+                    # Hive's member list includes minds hidden from the owner, so a hidden live mind still counts.
+                    members = (getattr(ctx, "swarm", None) or {}).get("member_ids")
+                    if isinstance(members, list):
+                        stale = {"swarm": swarm, "members": members}
                 wallet.remove_network(params.get("profile"), revision=match[2], **stale)
                 return {"status": "done", "message": "Network removed."}
             key = wallet.save_network(params.get("profile") or None, fields, revision=match[2])
