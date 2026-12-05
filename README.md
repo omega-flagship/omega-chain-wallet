@@ -10,7 +10,7 @@ Open **Apps → ASI:chain Wallet → Signers** after initializing the host walle
 - **Import key** accepts a 64-digit hex private key in a masked field. The browser encrypts it for the wallet process using Web Crypto RSA-OAEP with SHA-256. Use HTTPS or localhost. A Hive restart rotates the import recipient. Refresh the app if an import was interrupted. For encrypted F1R3node PKCS#8 files, use the host CLI below.
 - **Rename** adds, changes or clears a signer’s name in your wallet. The local operator can also rename signers added through the CLI. Importing an existing key preserves its name unless you supply another one. The app reports when a duplicate import changes the name.
 
-Your account sees the names in your personal signer list. The host stores them in owner-only `.name` files alongside the encrypted records. A name identifies a signer in the interface. Chain integrations continue to select it by its public key.
+Your account sees the names in your personal signer list. The host stores them in owner-only `.name` files alongside the encrypted records. A name identifies a signer in the interface. Chain integrations continue to select it by its public key. A personal signer list holds up to 32 signers. Generate and import refuse a new signer past that limit; re-importing a signer you already hold still works. Host signers are not counted.
 
 ## Configure ASI:chain networks
 

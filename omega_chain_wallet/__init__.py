@@ -304,6 +304,10 @@ def network_revision(profiles):
 
 _KEEP = object()
 
+# Each member's catalog read scans the shared vault, so personal signers have a cap per owner.
+# Host signers (no owner) stay with the operator and are not counted.
+PERSONAL_SIGNER_LIMIT = 32
+
 
 class Wallet:
     def __init__(self, vault, config, *, principal=None):
@@ -463,6 +467,8 @@ class Wallet:
                     _publish(vault, public.hex() + ".name", name.encode("utf-8"), replace=True)
                     outcome = "renamed"
             else:
+                if self.owner is not None and len(self._catalog(vault)[0]) >= PERSONAL_SIGNER_LIMIT:
+                    raise WalletError(f"A personal wallet holds up to {PERSONAL_SIGNER_LIMIT} signers.")
                 nonce = secrets.token_bytes(12)
                 record = nonce + AESGCM(master).encrypt(nonce, key.secret, DOMAIN + public + (self.owner or b""))
                 # Publish immutable ownership before the discoverable record under the same vault lock.
