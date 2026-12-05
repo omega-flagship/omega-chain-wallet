@@ -235,6 +235,27 @@ class PersonalWalletTests(unittest.TestCase):
         self.assertEqual((saved.minds, saved.mind_networks), ({"trader": self.key}, {"trader": key}))
         self.assertIn(key, Wallet.from_env(principal="user:alice").networks())
 
+    def test_departed_foreign_signer_is_left_as_is(self):
+        import omega_chain_wallet as wallet_module
+        fields = dict(name="Research", chain="ASItestnet", shard="testnet",
+                      observer=PUBLIC_RPC, validator=PUBLIC_RPC + "/validator")
+        key = act(self.alice, "save-network", **fields)["detail"]["profile"]
+        bob_key = act(self.bob, "generate", name="Scout")["detail"]["public_key"]
+        # The app refuses bob's signer on alice's network, so only an old or hand-edited file holds both.
+        with wallet_module._directory(self.host.vault) as vault:
+            wallet_module._write_assignments(vault, wallet_module.SwarmSigners(
+                "alpha", None, {"trader": self.key, "scout": bob_key}, None, {"trader": key, "scout": key}))
+        depart(self.alice)
+        result = act(self.alice, "remove-network", profile=key)
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["detail"], {"refresh": True})  # Alice's own detach was saved.
+        saved = self.host.assignments("alpha")
+        self.assertEqual((saved.minds, saved.mind_networks), ({"trader": NO_ASSIGNMENT, "scout": bob_key}, {"scout": key}))
+        self.assertIn(key, Wallet.from_env(principal="user:alice").networks())
+        result = act(self.alice, "remove-network", profile=key)
+        self.assertEqual(result["status"], "refused")
+        self.assertNotIn("detail", result)  # Bob's signer is not alice's to detach: nothing more is saved.
+
     def test_hidden_live_mind_still_blocks_removal(self):
         fields = dict(name="Research", chain="ASItestnet", shard="testnet",
                       observer=PUBLIC_RPC, validator=PUBLIC_RPC + "/validator")
