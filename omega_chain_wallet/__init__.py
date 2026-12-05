@@ -103,6 +103,16 @@ def _read_assignments(vault, filename):
     return SwarmSigners(data["swarm"], default, minds, network, mind_networks)
 
 
+def _write_assignments(vault, settings):
+    record = {"swarm": settings.swarm, "default": settings.default, "minds": settings.minds}
+    if settings.network or settings.mind_networks:
+        record.update(network=settings.network, mind_networks=settings.mind_networks)
+    data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if len(data) > _ASSIGNMENT_LIMIT:
+        raise WalletError("The swarm's signer configuration is full.")
+    _publish(vault, _assignment_file(settings.swarm), data, replace=True)
+
+
 # The host deploy adapter opens its own Wallet while preparing a transaction.
 # Pass precisely the signer resolved for the current Hive action through that call.
 _assigned_signer = ContextVar("omega_chain_wallet_assigned_signer", default=None)
@@ -527,8 +537,19 @@ class Wallet:
                 _write_networks(vault, profiles, self.owner)
             return key
 
-    def remove_network(self, key, *, revision):
+    def remove_network(self, key, *, revision, swarm=None, visible_minds=None):
+        """Remove an unassigned profile.
+
+        A member may pass the swarm they own and its visible minds. A reference from
+        a mind no longer visible there to the member's own profile is then detached:
+        the mind's network is cleared and its signer set to No assignment, so it cannot
+        fall back to another signer if it returns. Other references still refuse removal.
+        """
         key = profile_id(key)
+        stale_file = None
+        if swarm is not None and self.owner is not None and visible_minds is not None:
+            stale_file = _assignment_file(swarm)
+            visible_minds = set(visible_minds)
         if self.owner is not None and not key.startswith(PERSONAL_PREFIX):
             raise WalletError("Only the Hive local operator can remove shared networks.")
         if key == HOST:
@@ -538,11 +559,22 @@ class Wallet:
             profiles = _networks(vault, self.owner)
             if revision != network_revision(profiles) or key not in profiles:
                 raise WalletChanged("Networks changed. Refresh and try again.")
+            detached = None
             for filename in os.listdir(vault):
                 if re.fullmatch(r"swarm-[0-9a-f]{64}\.json", filename):
                     settings = _read_assignments(vault, filename)
+                    if filename == stale_file:
+                        stale = [m for m, n in settings.mind_networks.items() if n == key and m not in visible_minds]
+                        if stale and all(settings.minds.get(m) in (None, NO_ASSIGNMENT)
+                                         or _key_owner(vault, settings.minds[m]) == self.owner for m in stale):
+                            for mind in stale:
+                                del settings.mind_networks[mind]
+                                settings.minds[mind] = NO_ASSIGNMENT
+                            detached = settings
                     if key == settings.network or key in settings.mind_networks.values():
                         raise WalletError("This network is assigned. Clear its assignments before removing it.")
+            if detached is not None:
+                _write_assignments(vault, detached)
             del profiles[key]
             _write_networks(vault, profiles, self.owner)
 
@@ -560,7 +592,7 @@ class Wallet:
         """Store a public key, NO_ASSIGNMENT to disable signing, or None to inherit."""
         if self.owner is not None and (mind is None or public is None):
             raise WalletError("Choose a mind and a personal signer or No assignment.")
-        filename = _assignment_file(swarm)
+        _scope_id(swarm)
         if mind is not None:
             _scope_id(mind)
         if public is not None:
@@ -597,13 +629,7 @@ class Wallet:
                 settings.minds.pop(mind, None)
             else:
                 settings.minds[mind] = public
-            record = {"swarm": swarm, "default": settings.default, "minds": settings.minds}
-            if settings.network or settings.mind_networks:
-                record.update(network=settings.network, mind_networks=settings.mind_networks)
-            data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
-            if len(data) > _ASSIGNMENT_LIMIT:
-                raise WalletError("The swarm's signer configuration is full.")
-            _publish(vault, filename, data, replace=True)
+            _write_assignments(vault, settings)
 
     def selection_for_context(self, ctx):
         """Resolve only the actor and swarm supplied by Hive for this host-side action."""

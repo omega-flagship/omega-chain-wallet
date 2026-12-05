@@ -137,6 +137,42 @@ class PersonalWalletTests(unittest.TestCase):
         self.assertNotIn(key, own.networks())
         self.assertIn(bob_key, Wallet.from_env(principal="user:bob").networks())
 
+    def test_owner_can_remove_a_profile_still_named_by_a_removed_mind(self):
+        fields = dict(name="Research", chain="ASItestnet", shard="testnet",
+                      observer=PUBLIC_RPC, validator=PUBLIC_RPC + "/validator")
+        key = act(self.alice, "save-network", **fields)["detail"]["profile"]
+        self.assertEqual(act(self.alice, "assign", mind="trader", signer=self.key, network=key)["status"], "done")
+        # A live assignment still blocks removal.
+        self.assertEqual(act(self.alice, "remove-network", profile=key)["status"], "refused")
+        # A swarm member who does not own the swarm cannot detach anything.
+        stranger = person("user:alice", owner="user:bob")
+        stranger.agents = lambda: []
+        self.assertEqual(act(stranger, "remove-network", profile=key)["status"], "refused")
+        self.alice.agents = lambda: []  # The mind left the swarm.
+        self.assertEqual(act(self.alice, "remove-network", profile=key)["status"], "done")
+        self.assertNotIn(key, Wallet.from_env(principal="user:alice").networks())
+        saved = self.host.assignments("alpha")
+        self.assertEqual((saved.minds, saved.mind_networks), ({"trader": NO_ASSIGNMENT}, {}))
+        ctx = SimpleNamespace(swarm_id="alpha", swarm=self.alice.swarm,
+                              actor={"kind": "mind", "id": "trader", "route": "agent", "swarm_id": "alpha"})
+        with self.assertRaisesRegex(WalletError, "No assignment"):
+            self.host.selection_for_context(ctx)  # A returning mind does not fall back to another signer.
+
+    def test_stale_reference_in_another_swarm_still_blocks_removal(self):
+        fields = dict(name="Research", chain="ASItestnet", shard="testnet",
+                      observer=PUBLIC_RPC, validator=PUBLIC_RPC + "/validator")
+        key = act(self.alice, "save-network", **fields)["detail"]["profile"]
+        beta = person("user:alice")
+        for identity in (beta.viewer, beta.actor):
+            identity["swarm_id"] = "beta"
+        beta.swarm_id = "beta"
+        self.assertEqual(act(beta, "assign", mind="trader", signer=self.key, network=key)["status"], "done")
+        self.alice.agents = lambda: []
+        self.assertEqual(act(self.alice, "remove-network", profile=key)["status"], "refused")
+        self.assertEqual(self.host.assignments("beta").mind_networks, {"trader": key})
+        beta.agents = lambda: []
+        self.assertEqual(act(beta, "remove-network", profile=key)["status"], "done")
+
     def test_personal_local_connection_must_be_supported_when_used(self):
         local = dict(name="Local shard", chain="lab", shard="root", observer="http://127.0.0.1:40453",
                      validator="http://127.0.0.1:40413")
