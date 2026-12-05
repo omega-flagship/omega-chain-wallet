@@ -18,7 +18,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
-from .validation import WalletChanged, WalletError, _name
+from .validation import WalletChanged, WalletError, WalletPartlyChanged, _name
 
 
 def wallet_revision(entries):
@@ -581,7 +581,7 @@ class Wallet:
                         assigned = True
             if assigned:
                 if detached:
-                    raise WalletError("Minds that left this swarm no longer use this network, but it is still "
+                    raise WalletPartlyChanged("Minds that left this swarm no longer use this network, but it is still "
                                       "assigned. Clear its other assignments before removing it.")
                 raise WalletError("This network is assigned. Clear its assignments before removing it.")
             del profiles[key]

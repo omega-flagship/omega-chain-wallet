@@ -401,7 +401,11 @@ async function changeNetwork(action, params) {
       await load('page-' + page);
       throw new Error('Networks changed. Review the current list and try again.');
     }
-    if (result?.status !== 'done') throw new Error(result?.message || 'The host could not update the network.');
+    if (result?.status !== 'done') {
+      // A refused removal can still have saved a change (departed minds detached): reload so the next edit is current.
+      if (result?.detail?.refresh) await load('page-' + page);
+      throw new Error(result?.message || 'The host could not update the network.');
+    }
     const graph = await load('page-' + page);
     if (version !== contextVersion || !graph) return;
     const saved = action === 'save-network';

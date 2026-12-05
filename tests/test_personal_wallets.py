@@ -191,18 +191,26 @@ class PersonalWalletTests(unittest.TestCase):
         for ctx in (self.alice, beta):
             self.assertEqual(act(ctx, "assign", mind="trader", signer=self.key, network=key)["status"], "done")
             depart(ctx)  # A stale reference in both swarms before any cleanup.
+        self.alice.swarm["member_ids"] = ["scout"]  # Another mind stays in alpha.
+        self.alice.agents = lambda: [{"id": "scout", "name": "Scout"}]
+        before = graph(self.alice)["revision"]
         result = act(self.alice, "remove-network", profile=key)
         self.assertEqual(result["status"], "refused")
         self.assertIn("still assigned", result["message"])
+        # The detach was saved, so the page the owner holds is outdated: the refusal asks the UI to reload.
+        self.assertEqual(result["detail"], {"refresh": True})
+        scout = {"base_revision": before, "mind": "scout", "signer": self.key}
+        self.assertEqual(program.act(self.alice, "assign", [], scout)["status"], "stale")
+        self.assertEqual(act(self.alice, "assign", mind="scout", signer=self.key)["status"], "done")  # After a reload.
         alpha = self.host.assignments("alpha")
-        self.assertEqual((alpha.minds, alpha.mind_networks), ({"trader": NO_ASSIGNMENT}, {}))
+        self.assertEqual((alpha.minds, alpha.mind_networks), ({"trader": NO_ASSIGNMENT, "scout": self.key}, {}))
         self.assertEqual(self.host.assignments("beta").mind_networks, {"trader": key})
         self.assertIn(key, Wallet.from_env(principal="user:alice").networks())  # Kept while beta names it.
         self.assertEqual(act(beta, "remove-network", profile=key)["status"], "done")
         self.assertNotIn(key, Wallet.from_env(principal="user:alice").networks())
         for swarm in ("alpha", "beta"):
             saved = self.host.assignments(swarm)
-            self.assertEqual((saved.minds, saved.mind_networks), ({"trader": NO_ASSIGNMENT}, {}))
+            self.assertEqual((saved.minds.get("trader"), saved.mind_networks), (NO_ASSIGNMENT, {}))
 
     def test_hidden_live_mind_still_blocks_removal(self):
         fields = dict(name="Research", chain="ASItestnet", shard="testnet",
@@ -210,7 +218,9 @@ class PersonalWalletTests(unittest.TestCase):
         key = act(self.alice, "save-network", **fields)["detail"]["profile"]
         self.assertEqual(act(self.alice, "assign", mind="trader", signer=self.key, network=key)["status"], "done")
         self.alice.agents = lambda: []  # Hidden from the owner, still a member of the swarm.
-        self.assertEqual(act(self.alice, "remove-network", profile=key)["status"], "refused")
+        result = act(self.alice, "remove-network", profile=key)
+        self.assertEqual(result["status"], "refused")
+        self.assertNotIn("detail", result)  # Nothing was saved, so the page stays current.
         del self.alice.swarm["member_ids"]  # A Hive without a member list detaches nothing.
         self.assertEqual(act(self.alice, "remove-network", profile=key)["status"], "refused")
         saved = self.host.assignments("alpha")

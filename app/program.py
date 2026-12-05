@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
 from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
+from omega_chain_wallet.validation import WalletPartlyChanged
 
 
 # Only the host process holds the import recipient's private key. Reloading the app rotates it.
@@ -248,6 +249,9 @@ def act(ctx, action, items, params):
             raise WalletError("Choose a supported action and signer.")
     except WalletChanged as exc:
         return {"status": "stale", "message": str(exc)}
+    except WalletPartlyChanged as exc:
+        # The detach was saved, so the page's assignment revision is outdated: tell the UI to reload.
+        return {"status": "refused", "message": str(exc), "detail": {"refresh": True}}
     except WalletError as exc:
         return {"status": "refused", "message": str(exc)}
     except OSError:
