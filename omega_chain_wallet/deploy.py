@@ -1,6 +1,6 @@
 """Signer selection for policy-checked Hive actions using the chain-tools deployer."""
 
-from . import Wallet, WalletError
+from . import Wallet, WalletError, _signing_assignment
 
 
 def prepare_deploy(ctx, writer, term, *, fallback=None, required=None, owner_only=False):
@@ -39,7 +39,8 @@ def _prepare(assigned, writer, term, fallback, required, owner_only):
     signer = assigned or fallback
     if required and signer and signer.lower() != required.lower():
         raise WalletError("The assigned wallet differs from the signer required by this contract.")
-    signed = writer.prepare(term, wallet_public_key=signer) if signer else writer.prepare(term)
+    with _signing_assignment(assigned):
+        signed = writer.prepare(term, wallet_public_key=signer) if signer else writer.prepare(term)
     if required and signed["deployer"].lower() != required.lower():
         raise WalletError("The host signer differs from the signer required by this contract.")
     return signed

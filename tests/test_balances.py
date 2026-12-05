@@ -144,6 +144,29 @@ class BalanceTests(unittest.TestCase):
         self.assertTrue(req.headers["Authorization"].startswith("Basic "))
         self.assertFalse(any("Authorization" in r.headers for r in self.calls if r.method == "GET"))
 
+    def test_member_balances_and_faucet_follow_the_account(self):
+        def member(principal):
+            identity = {"kind": "person", "local_operator": False, "route": "operator",
+                        "role": "member", "principal": principal, "swarm_id": "alpha"}
+            self.ctx = SimpleNamespace(viewer=identity, actor=identity.copy(), swarm_id="alpha",
+                                       swarm={"name": "Shared", "owner": "user:owner"})
+        member("user:alice")
+        wallet = Wallet.from_env(principal="user:alice")
+        keys = [wallet.generate("A"), wallet.generate("B")]
+        a = self.view()
+        self.assertEqual({row["key"] for row in a["items"][0]["balances"]["rows"]}, set(keys))
+        self.assertNotIn("assignments", a["items"][0])
+        self.assertEqual(self.claim(a["revision"])["status"], "refused")  # operator's signer
+        self.assertEqual(self.claim(a["revision"], signer=keys[0])["detail"], self.transfer_json)
+        self.assertEqual(self.claim(a["revision"], signer=keys[1])["status"], "refused")
+        member("user:bob")
+        other = Wallet.from_env(principal="user:bob").generate("C")
+        b = self.view()
+        self.assertEqual([r["key"] for r in b["items"][0]["balances"]["rows"]], [other])
+        self.assertEqual(self.claim(b["revision"], signer=keys[0])["status"], "refused")
+        self.assertEqual(self.claim(b["revision"], signer=other)["status"], "done")
+        self.assertEqual(len([r for r in self.calls if r.method == "POST"]), 2)
+
     def test_faucet_declines_redirects_and_mismatched_network(self):
         revision = self.view()["revision"]
         self.shard = "other"
