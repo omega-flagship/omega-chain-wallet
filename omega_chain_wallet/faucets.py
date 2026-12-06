@@ -1,0 +1,62 @@
+"""Validation and routing for the ASI faucet transfer API."""
+from ipaddress import ip_address, ip_network
+import socket
+from urllib.parse import urlsplit
+
+import httpx
+
+from .validation import WalletError
+
+
+_NAT64 = ip_network("64:ff9b::/96")
+
+
+def faucet_endpoint(value):
+    """Accept an HTTPS site, API base, or full transfer URL."""
+    message = "Enter an HTTPS faucet URL without embedded credentials, a query, or a fragment."
+    if (not isinstance(value, str) or not value.isascii() or len(value) > 1024
+            or any(ord(c) <= 32 or ord(c) == 127 for c in value) or any(c in value for c in "\\?#")):
+        raise WalletError(message)
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or "%" in parts.netloc or parts.port == 0):
+            raise ValueError
+        url = httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        raise WalletError(message) from None
+    path = parts.path.rstrip("/")
+    if not path:
+        path = "/api"
+    if not path.endswith("/transfer"):
+        path += "/transfer"
+    result = str(url.copy_with(path=path))
+    if len(result) > 1024:
+        raise WalletError(message)
+    return result
+
+
+def basic_login(user, password):
+    if (not all(isinstance(s, str) and s and len(s.encode("utf-8")) <= 512 and
+                all(ord(c) >= 32 and ord(c) != 127 for c in s) for s in (user, password)) or ":" in user):
+        raise WalletError("Enter both a faucet username and password (up to 512 bytes each).")
+    return user, password
+
+
+def public_destination(endpoint):
+    """Pin the connection to a public IP while verifying TLS for the original hostname."""
+    url = httpx.URL(endpoint)
+    try:
+        results = socket.getaddrinfo(url.host, url.port or 443, type=socket.SOCK_STREAM)
+        addresses = [ip_address(item[4][0]) for item in results]
+    except (ValueError, OSError):
+        raise WalletError("Could not resolve the faucet address.") from None
+    for addr in addresses:
+        if (not addr.is_global or addr.is_multicast or getattr(addr, "ipv4_mapped", None)
+                or getattr(addr, "sixtofour", None) or getattr(addr, "teredo", None)
+                or addr in _NAT64):
+            raise WalletError("Personal faucets require a public HTTPS address.")
+    if not addresses:
+        raise WalletError("Could not resolve the faucet address.")
+    return url.copy_with(host=str(addresses[0])), {"headers": {"Host": url.netloc.decode("ascii")},
+                                                  "extensions": {"sni_hostname": url.host}}

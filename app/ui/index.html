@@ -114,6 +114,19 @@
             <label>Validator URL<input id="network-validator" type="url" required autocomplete="off" placeholder="http://127.0.0.1:40413"></label>
           </div>
           <small id="network-endpoint-hint">Use local HTTP node endpoints or the ASI public testnet RPC and validator.</small>
+          <div class="network-fields">
+            <label>Faucet<select id="faucet-mode">
+              <option value="inherit">Hive default (ASI public testnet)</option>
+              <option value="none">No faucet</option><option value="custom">Custom faucet</option>
+            </select></label>
+            <label id="faucet-url-field" hidden>Faucet URL<input id="faucet-url" type="url" required maxlength="1024" autocomplete="off" placeholder="https://faucet.example/api/transfer"></label>
+            <label id="faucet-auth-field" hidden>Faucet authentication<select id="faucet-auth">
+              <option value="none">No authentication</option><option value="keep" hidden>Keep saved login</option>
+              <option value="set">Set username and password</option>
+            </select></label>
+            <label id="faucet-user-field" hidden>Faucet username<input id="faucet-user" required maxlength="512" autocomplete="off" spellcheck="false"></label>
+            <label id="faucet-pass-field" hidden>Faucet password<input id="faucet-pass" type="password" required maxlength="512" autocomplete="new-password"></label>
+          </div>
           <div class="actions"><button id="save-network" type="button" class="primary">Save network</button><button type="button" id="cancel-network">Cancel</button><button type="button" id="restore-network" hidden>Use Hive settings</button></div>
         </section>
         <p id="network-feedback" role="alert"></p><p id="network-notice" role="status"></p>

@@ -1,7 +1,8 @@
 """Host-held F1R3node signing keys with separate operator and personal catalogs."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import base64
 import fcntl
 import hashlib
 import hmac
@@ -17,6 +18,7 @@ from coincurve import PrivateKey, PublicKey
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .faucets import basic_login, faucet_endpoint
 from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
 from .validation import WalletChanged, WalletError, WalletPartlyChanged, _name
 
@@ -250,15 +252,15 @@ _DEFAULT_NETWORK_FILE = "network-default.json"
 
 def _saved_default_network(vault, *, connection_only=False):
     try:
-        raw = _read(vault, _DEFAULT_NETWORK_FILE, 4096, exact=False)
+        raw = _read(vault, _DEFAULT_NETWORK_FILE, 8192, exact=False)
     except FileNotFoundError:
         return None
     try:
         fields = json.loads(raw)
-        if isinstance(fields, dict) and fields.keys() == {"name"}:
-            profile = NetworkProfile.parse(NetworkProfile.host().fields() | fields)
+        if isinstance(fields, dict) and fields.keys() <= {"name", "faucet_url", "faucet_auth"}:
+            profile = NetworkProfile.from_record(NetworkProfile.host().fields() | fields)
             return None if connection_only else profile
-        return NetworkProfile.parse(fields)
+        return NetworkProfile.from_record(fields)
     except (TypeError, ValueError):
         raise WalletError("Could not read the wallet default network.") from None
 
@@ -269,7 +271,7 @@ def _network_file(owner):
 
 def _saved_networks(vault, owner):
     try:
-        raw = _read(vault, _network_file(owner), 128 * 1024, exact=False)
+        raw = _read(vault, _network_file(owner), 256 * 1024, exact=False)
     except FileNotFoundError:
         return {}
     try:
@@ -277,7 +279,7 @@ def _saved_networks(vault, owner):
         prefix = PERSONAL_PREFIX if owner is not None else "net-"
         if not isinstance(records, dict) or any(not key.startswith(prefix) for key in records):
             raise ValueError
-        return {profile_id(key): NetworkProfile.parse(data) for key, data in records.items()}
+        return {profile_id(key): NetworkProfile.from_record(data) for key, data in records.items()}
     except (TypeError, ValueError):
         raise WalletError("Could not read the wallet network profiles.") from None
 
@@ -294,15 +296,19 @@ def _networks(vault, owner=None):
 
 def _write_networks(vault, profiles, owner):
     prefix = PERSONAL_PREFIX if owner is not None else "net-"
-    data = {k: p.fields() for k, p in profiles.items() if k.startswith(prefix)}
+    data = {k: p.stored_fields() for k, p in profiles.items() if k.startswith(prefix)}
     _publish(vault, _network_file(owner), json.dumps(data, sort_keys=True).encode("ascii"), replace=True)
 
 
 def network_revision(profiles):
-    return wallet_revision([(key, profile.fields()) for key, profile in sorted(profiles.items())])
+    return wallet_revision([(key, profile.stored_fields()) for key, profile in sorted(profiles.items())])
 
 
 _KEEP = object()
+
+# Each member's catalog read scans the shared vault, so personal signers have a cap per owner.
+# Host signers (no owner) stay with the operator and are not counted.
+PERSONAL_SIGNER_LIMIT = 32
 
 
 class Wallet:
@@ -463,6 +469,8 @@ class Wallet:
                     _publish(vault, public.hex() + ".name", name.encode("utf-8"), replace=True)
                     outcome = "renamed"
             else:
+                if self.owner is not None and len(self._catalog(vault)[0]) >= PERSONAL_SIGNER_LIMIT:
+                    raise WalletError(f"A personal wallet holds up to {PERSONAL_SIGNER_LIMIT} signers.")
                 nonce = secrets.token_bytes(12)
                 record = nonce + AESGCM(master).encrypt(nonce, key.secret, DOMAIN + public + (self.owner or b""))
                 # Publish immutable ownership before the discoverable record under the same vault lock.
@@ -501,7 +509,23 @@ class Wallet:
         except FileNotFoundError:
             return _networks(None)
 
-    def save_network(self, key, fields, *, revision):
+    def _faucet_binding(self, key, url):
+        owner = self.owner if key.startswith(PERSONAL_PREFIX) else None
+        return DOMAIN + b"faucet/" + (owner or b"") + key.encode("ascii") + b"/" + url.encode("ascii")
+
+    def faucet_login(self, key, profile):
+        if not profile.faucet_auth:
+            return None
+        with _directory(self.vault) as vault:
+            master = self._master(vault)
+            try:
+                data = base64.b64decode(profile.faucet_auth, validate=True)
+                payload = AESGCM(master).decrypt(data[:12], data[12:], self._faucet_binding(key, profile.faucet_url))
+                return basic_login(*json.loads(payload))
+            except (InvalidTag, ValueError, TypeError):
+                raise WalletError("Could not read the saved faucet login. Set it again in Networks.") from None
+
+    def save_network(self, key, fields, *, revision, faucet_url=_KEEP, faucet_login=_KEEP):
         profile = NetworkProfile.parse(fields)
         with _directory(self.vault, create=True) as vault:
             _lock(vault, fcntl.LOCK_EX, bounded=True)
@@ -519,13 +543,29 @@ class Wallet:
                 check_personal_connection(profile, profiles)
             if any(p.name.casefold() == profile.name.casefold() for k, p in profiles.items() if k != key):
                 raise WalletError("A network already uses this name.")
+            previous = profiles.get(key)
+            url = previous.faucet_url if previous else None
+            if faucet_url is not _KEEP:
+                url = faucet_url if faucet_url in (None, "") else faucet_endpoint(faucet_url)
+            sealed = previous.faucet_auth if previous and url == previous.faucet_url else ""
+            if faucet_login is None:
+                sealed = ""
+            elif faucet_login is not _KEEP:
+                if not url:
+                    raise WalletError("Set a custom faucet URL before adding a login.")
+                credentials = basic_login(*faucet_login)
+                nonce = secrets.token_bytes(12)
+                ciphertext = AESGCM(self._master(vault)).encrypt(
+                    nonce, json.dumps(credentials, ensure_ascii=False).encode(), self._faucet_binding(key, url))
+                sealed = base64.b64encode(nonce + ciphertext).decode("ascii")
+            profile = replace(profile, faucet_url=url, faucet_auth=sealed)
             host = NetworkProfile.host()
             if key == HOST:
                 if profile != host:
-                    fields = profile.fields()
-                    # A display-only rename continues to follow the Hive connection.
-                    if fields == (host.fields() | {"name": profile.name}):
-                        fields = {"name": profile.name}
+                    fields = profile.stored_fields()
+                    # Name and faucet overrides can follow the live Hive RPC settings.
+                    if profile.fields() == (host.fields() | {"name": profile.name}):
+                        fields = {k: v for k, v in fields.items() if k in ("name", "faucet_url", "faucet_auth")}
                     _publish(vault, _DEFAULT_NETWORK_FILE, json.dumps(fields).encode("ascii"), replace=True)
                 elif _exists(vault, _DEFAULT_NETWORK_FILE):
                     os.unlink(_DEFAULT_NETWORK_FILE, dir_fd=vault)

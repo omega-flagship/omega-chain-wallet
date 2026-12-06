@@ -8,7 +8,7 @@ from unittest.mock import patch
 from coincurve import PrivateKey, PublicKey
 from cryptography.hazmat.primitives import serialization
 from app import program
-from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletError, network_revision
+from omega_chain_wallet import NO_ASSIGNMENT, PERSONAL_SIGNER_LIMIT, Wallet, WalletError, network_revision
 from omega_chain_wallet.deploy import prepare_deploy
 from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC
 
@@ -75,6 +75,28 @@ class PersonalWalletTests(unittest.TestCase):
         self.assertEqual(Wallet.from_env(principal="user:alice").entries(),
                          sorted([(self.key, "My signer"), (private.public_key.format(False).hex(), "Savings")]))
         self.assertEqual(Wallet.from_env(principal="user:bob").public_keys(), [])
+
+    def test_personal_signers_are_capped_per_owner_on_generate_and_import(self):
+        own = Wallet.from_env(principal="user:alice")
+        held = PrivateKey()
+        own.import_signer(held.secret, "Held")
+        for _ in range(PERSONAL_SIGNER_LIMIT - 2):
+            own.generate()
+        self.assertEqual(len(own.public_keys()), PERSONAL_SIGNER_LIMIT)
+        refused = act(self.alice, "generate", name="One too many")
+        self.assertEqual(refused["status"], "refused")
+        self.assertIn(str(PERSONAL_SIGNER_LIMIT), refused["message"])
+        recipient = serialization.load_der_public_key(
+            base64.b64decode(graph(self.alice)["items"][0]["import_recipient"]))
+        def envelope(secret):
+            return base64.b64encode(recipient.encrypt(secret, program._OAEP)).decode()
+        self.assertEqual(act(self.alice, "import", envelope=envelope(PrivateKey().secret))["status"], "refused")
+        self.assertEqual(len(own.public_keys()), PERSONAL_SIGNER_LIMIT)
+        # Re-importing a signer the owner already holds adds nothing and stays allowed.
+        again = act(self.alice, "import", name="Held again", envelope=envelope(held.secret))
+        self.assertEqual((again["status"], again["detail"]["import_outcome"]), ("done", "renamed"))
+        self.assertEqual(act(self.bob, "generate")["status"], "done")
+        self.assertTrue(self.host.generate("Operator"))
 
     def test_assignment_requires_own_swarm_visible_mind_and_own_signer(self):
         self.assertNotIn("assignments", graph(self.bob)["items"][0])
