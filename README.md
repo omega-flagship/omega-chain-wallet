@@ -22,13 +22,21 @@ In **Networks**, the local operator can see the Hive service’s configured chai
 
 Profiles added by the local operator are shared with all accounts. Editing a profile applies to its assignments on their next use. Remove an unused profile from the list. Click **Edit** on a network you manage to change its name or connection settings. The **Wallet default** row starts with the Hive service’s connection. Editing only its name keeps it connected to the Hive service. Saving different connection settings changes the default used by wallet-backed actions across swarms. To follow the Hive service again, click **Edit → Use Hive settings → Save network**.
 
-## Native balances and the testnet faucet
+## Native balances and faucets
 
 Open **Apps → ASI:chain Wallet → Native Balances** while signed in. Each row shows the ASI address and native balance for one of your signers on one configured network. Use **Refresh** to read current balances. Larger wallets have multiple pages. The host checks the observer's network and shard, reads its published token precision, and queries `/api/balance/<address>`. If the observer omits token precision, the wallet shows exact atomic units. An unreachable observer produces an error on its own rows.
 
-**Faucet** requests test ASI for the address in a public testnet row. The host submits the request and shows the returned deploy ID. Requests have a one-minute cooldown per account and address. Refresh after finalization to see the new balance. Local networks have no testnet faucet.
+In **Networks → Add network** or **Edit**, choose a faucet setting for the profile.
 
-Set `TESTNET_FAUCET_URL`, `TESTNET_FAUCET_USER`, and `TESTNET_FAUCET_PASS` on the Hive service or in the wallet source checkout's ignored `.env` when installed in editable mode. Service environment variables take precedence. Set the URL to the HTTPS faucet site or its API base (for example, `https://faucet.testnet.asichain.io` or `https://faucet.testnet.asichain.io/api`). The wallet uses HTTP Basic authentication on the host. A faucet request sends only the signer's derived public address to the configured faucet.
+- **Hive default (ASI public testnet)** uses the Hive service’s testnet faucet when the profile points to the ASI public testnet. Existing profiles use this setting.
+- **No faucet** disables funding requests for this profile. Native balances are still available.
+- **Custom faucet** accepts an HTTPS site, API base, or full transfer URL. A site such as `https://faucet.example` uses `/api/transfer`. Choose **No authentication** for a public faucet or **Set username and password** for HTTP Basic authentication. Personal faucet URLs must resolve to public addresses.
+
+The browser encrypts the login for the wallet host, which stores it encrypted with the wallet’s wrapping key. On a later edit, **Keep saved login** preserves it. To remove the login, choose **No authentication** and save. Changing the faucet URL clears the previous login.
+
+In **Native Balances**, **Faucet** requests funds for the address on that network row. The host posts `{"to_address":"…"}` to the transfer endpoint and shows the returned `deploy_id`. Requests have a one-minute cooldown per account and address. Refresh after finalization to read the new balance.
+
+To configure the Hive default, set `TESTNET_FAUCET_URL` on the Hive service or in the wallet checkout’s ignored `.env` file for an editable installation. If the faucet requires a login, also set `TESTNET_FAUCET_USER` and `TESTNET_FAUCET_PASS`. Service variables take precedence. Custom network profiles use their own authentication settings.
 
 ## Choose a signer and network for a swarm or mind
 
@@ -128,7 +136,7 @@ Use separate directories on a local Linux filesystem under trusted parent direct
 
 Back up the complete encrypted record directory and the wrapping key separately, with access restricted to the operator. Restore both to recover signing. Losing the wrapping key requires recovery from an independent backup of the original signer. Import leaves the source file under its existing protection.
 
-The Unix service account is the custody boundary. Code running as that account or as root can use its keys. Run untrusted minds outside that account’s filesystem access. The app uses the authenticated Hive principal for personal wallet actions and checks swarm ownership for personal assignments. Shared network settings and swarm defaults require the local operator. Only the encrypted import payload crosses the app bridge. Generated private keys and the wrapping key stay on the host.
+The Unix service account is the custody boundary. Code running as that account or as root can use its keys. Run untrusted minds outside that account’s filesystem access. The app uses the authenticated Hive principal for personal wallet actions and checks swarm ownership for personal assignments. Shared network settings and swarm defaults require the local operator. The browser encrypts imported private keys and faucet logins before sending them through the app bridge. Generated private keys and the wrapping key stay on the host.
 
 ## Verification
 

@@ -2,15 +2,19 @@
 import asyncio
 import base64
 import binascii
+import json
 import re
 from functools import wraps
 from threading import Lock
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
-from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile
+from omega_chain_wallet.faucets import basic_login, faucet_endpoint
+from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile, resolve_network
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
 
 
@@ -18,6 +22,10 @@ from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError
 _recipient = None
 _recipient_lock = Lock()
 _OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+
+_FAUCET_OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
+                            label=b"omega-chain-wallet/faucet-login/v1")
 
 
 def _import_recipient():
@@ -37,11 +45,13 @@ def describe():
                 {"id": "rename", "label": "Rename signer", "applies_to": ["public-key"], "params": {"name": name}},
                 {"id": "save-network", "label": "Save network", "applies_to": [],
                  "params": {"profile": "Saved network to edit, or empty to add", "name": "Network name",
-                            "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL"}},
+                            "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL",
+                            "faucet_url": "HTTPS faucet URL, empty to disable, or inherit",
+                            "faucet_envelope": "Encrypted faucet login, or empty for anonymous requests"}},
                 {"id": "remove-network", "label": "Remove network", "applies_to": [],
                  "params": {"profile": "Unused saved network"}},
-                {"id": "request-faucet", "label": "Request testnet ASI", "applies_to": [],
-                 "params": {"profile": "ASI public testnet network", "signer": "Registered public key"}},
+                {"id": "request-faucet", "label": "Request faucet funds", "applies_to": [],
+                 "params": {"profile": "Saved network with a faucet", "signer": "Registered public key"}},
                 {"id": "assign", "label": "Set wallet assignment", "applies_to": [],
                  "params": {"mind": "Target mind in this swarm, or empty for the swarm default",
                             "network": "Saved network, or empty to inherit",
@@ -139,6 +149,8 @@ def view(ctx, focus, stage):
         for key, profile in profiles.items():
             editable = operator or key.startswith(PERSONAL_PREFIX)
             fields = profile.fields() if editable else {"name": profile.name, "chain": profile.chain, "shard": profile.shard}
+            if editable:
+                fields.update(faucet_url=profile.faucet_url, has_faucet_login=bool(profile.faucet_auth))
             root["networks"].append({"id": key, "editable": editable, **fields})
         revision += f"/{network_revision(profiles)}"
         if balances:
@@ -165,6 +177,35 @@ def _open_envelope(envelope):
         return _import_recipient().decrypt(ciphertext, _OAEP)
     except (binascii.Error, ValueError):
         raise WalletError("Could not open the import. Refresh the wallet and enter the key again.") from None
+
+
+def _faucet_options(fields, revision, profile_id):
+    options = {}
+    if "faucet_url" in fields:
+        url = fields.pop("faucet_url")
+        if url == "inherit":
+            options["faucet_url"] = None
+        else:
+            options["faucet_url"] = faucet_endpoint(url) if url != "" else ""
+    if "faucet_envelope" not in fields:
+        return options
+    envelope = fields.pop("faucet_envelope")
+    if envelope == "":
+        options["faucet_login"] = None
+        return options
+    if not options.get("faucet_url") or not isinstance(envelope, str) or len(envelope) > 4096:
+        raise WalletError("Use the network editor to set a faucet login.")
+    try:
+        wrapped, payload = (base64.b64decode(part, validate=True) for part in envelope.split("."))
+        aes_key = _import_recipient().decrypt(wrapped, _FAUCET_OAEP)
+        binding = f"{revision}\n{profile_id}\n{url}".encode()
+        login = json.loads(AESGCM(aes_key).decrypt(payload[:12], payload[12:], binding))
+        if not isinstance(login, list) or len(login) != 2:
+            raise ValueError
+        options["faucet_login"] = basic_login(*login)
+    except (ValueError, InvalidTag, RecursionError):
+        raise WalletError("Could not open the faucet login. Refresh and re-enter both fields.") from None
+    return options
 
 
 @_off_loop
@@ -202,7 +243,10 @@ def act(ctx, action, items, params):
             profile = params["profile"]
             if not isinstance(profile, str) or profile not in profiles:
                 raise WalletError("Choose a saved network.")
-            return {"status": "done", "detail": {"deploy_id": request_faucet(profiles[profile], key, principal=principal)}}
+            selected = resolve_network(profiles, profile)
+            deploy_id = request_faucet(selected, key, principal=principal, login=wallet.faucet_login(profile, selected),
+                                       personal_url=profile.startswith(PERSONAL_PREFIX))
+            return {"status": "done", "detail": {"deploy_id": deploy_id}}
         if action in ("save-network", "remove-network") and not items:
             if not match[2]:
                 raise WalletChanged("Refresh the network list before editing.")
@@ -216,7 +260,9 @@ def act(ctx, action, items, params):
                     stale = {"swarm": swarm, "visible_minds": [m["id"] for m in ctx.agents()]}
                 wallet.remove_network(params.get("profile"), revision=match[2], **stale)
                 return {"status": "done", "message": "Network removed."}
-            key = wallet.save_network(params.get("profile") or None, fields, revision=match[2])
+            profile = params.get("profile") or ""
+            options = _faucet_options(fields, params["base_revision"], profile)
+            key = wallet.save_network(profile or None, fields, revision=match[2], **options)
             return {"status": "done", "detail": {"profile": key}, "message": "Network saved."}
         if action == "assign" and not items:
             if not swarm or ctx.actor.get("swarm_id") != swarm or not match[3]:

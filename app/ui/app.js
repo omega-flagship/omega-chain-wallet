@@ -289,8 +289,24 @@ function clearNetworkMessages() {
   el('network-notice').textContent = '';
 }
 
+function updateFaucetFields() {
+  const custom = el('faucet-mode').value === 'custom';
+  const profile = networks.find(network => network.id === editingProfile);
+  const auth = el('faucet-auth');
+  const keep = auth.querySelector('[value="keep"]');
+  keep.hidden = !custom || !profile?.has_faucet_login || el('faucet-url').value.trim() !== profile.faucet_url;
+  if (!custom || (auth.value === 'keep' && keep.hidden)) auth.value = 'none';
+  const enterLogin = custom && auth.value === 'set';
+  el('faucet-url-field').hidden = el('faucet-auth-field').hidden = !custom;
+  el('faucet-user-field').hidden = el('faucet-pass-field').hidden = !enterLogin;
+  if (!enterLogin) el('faucet-user').value = el('faucet-pass').value = '';
+}
+
 function closeNetworkEditor() {
   editingProfile = null;
+  el('faucet-mode').value = 'inherit';
+  el('faucet-url').value = '';
+  updateFaucetFields();
   el('network-editor').hidden = true;
   el('network-preset').value = 'local';
   for (const field of networkFields) el('network-' + field).value = '';
@@ -319,7 +335,11 @@ function editNetwork(profile) {
   el('restore-network').hidden = profile?.id !== 'host';
   if (profile) {
     for (const field of networkFields) el('network-' + field).value = profile[field];
+    el('faucet-mode').value = profile.faucet_url == null ? 'inherit' : profile.faucet_url ? 'custom' : 'none';
+    el('faucet-url').value = profile.faucet_url || '';
+    el('faucet-auth').value = profile.has_faucet_login ? 'keep' : 'none';
   } else applyPreset();
+  updateFaucetFields();
   el('network-editor').hidden = false;
   el('network-name').focus();
 }
@@ -395,6 +415,13 @@ async function changeNetwork(action, params) {
   clearNetworkMessages();
   setBusy(true);
   try {
+    if (action === 'save-network' && el('faucet-mode').value === 'custom' && el('faucet-auth').value === 'set') {
+      if (!globalThis.crypto?.subtle) throw new Error('Use HTTPS or localhost to encrypt the faucet login.');
+      const login = sealFaucetLogin(params);
+      el('faucet-user').value = el('faucet-pass').value = '';
+      params.faucet_envelope = await login;
+      if (version !== contextVersion) return;
+    }
     const result = await request('act', {action, items: [], params, base_revision: revision});
     if (version !== contextVersion) return;
     if (result?.status === 'stale') {
@@ -517,7 +544,7 @@ function renderBalances(data, allowed) {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = 'Faucet';
-      button.setAttribute('aria-label', 'Request testnet ASI for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
+      button.setAttribute('aria-label', 'Request faucet funds for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
       button.onclick = () => claimFaucet(balance);
       action.append(button);
     } else {
@@ -534,7 +561,7 @@ async function claimFaucet(balance) {
   const version = contextVersion;
   const feedback = el('balance-feedback');
   const label = balance.name || shortKey(balance.key);
-  feedback.textContent = 'Requesting testnet ASI for ' + label + '…';
+  feedback.textContent = 'Requesting faucet funds for ' + label + '…';
   feedback.removeAttribute('data-error');
   setBusy(true);
   try {
@@ -651,15 +678,36 @@ async function load(focus) {
   }
 }
 
+async function encryptForHost(bytes, label) {
+  const der = Uint8Array.from(atob(recipient), char => char.charCodeAt(0));
+  const key = await crypto.subtle.importKey('spki', der, {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['encrypt']);
+  const encrypted = await crypto.subtle.encrypt({name: 'RSA-OAEP', label}, key, bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(encrypted)));
+}
+
 async function seal(value) {
   const secret = Uint8Array.from(value.match(/../g), pair => parseInt(pair, 16));
   try {
-    const der = Uint8Array.from(atob(recipient), char => char.charCodeAt(0));
-    const key = await crypto.subtle.importKey('spki', der, {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['encrypt']);
-    const encrypted = await crypto.subtle.encrypt({name: 'RSA-OAEP'}, key, secret);
-    return btoa(String.fromCharCode(...new Uint8Array(encrypted)));
+    return await encryptForHost(secret);
   } finally {
     secret.fill(0);
+  }
+}
+
+async function sealFaucetLogin(params) {
+  const text = new TextEncoder();
+  const data = text.encode(JSON.stringify([el('faucet-user').value, el('faucet-pass').value]));
+  const binding = text.encode([revision, params.profile, params.faucet_url].join('\n'));
+  const aes = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  try {
+    const wrapped = await encryptForHost(aes, text.encode('omega-chain-wallet/faucet-login/v1'));
+    const key = await crypto.subtle.importKey('raw', aes, 'AES-GCM', false, ['encrypt']);
+    const encrypted = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: binding}, key, data);
+    return wrapped + '.' + btoa(String.fromCharCode(...iv, ...new Uint8Array(encrypted)));
+  } finally {
+    aes.fill(0);
+    data.fill(0);
   }
 }
 
@@ -833,15 +881,27 @@ el('cancel-network').onclick = () => {
 el('restore-network').onclick = () => {
   if (editingProfile !== 'host' || !hostNetwork) return;
   for (const field of networkFields) el('network-' + field).value = hostNetwork[field];
+  el('faucet-mode').value = 'inherit';
+  el('faucet-url').value = '';
+  updateFaucetFields();
   clearNetworkMessages();
 };
 el('network-preset').onchange = applyPreset;
+el('faucet-mode').onchange = el('faucet-auth').onchange = el('faucet-url').oninput = updateFaucetFields;
 el('save-network').onclick = () => {
   for (const field of networkFields) {
     if (!el('network-' + field).reportValidity()) return;
   }
   const params = {profile: editingProfile || ''};
   for (const field of networkFields) params[field] = el('network-' + field).value.trim();
+  const faucet = el('faucet-mode').value;
+  params.faucet_url = faucet === 'custom' ? el('faucet-url').value.trim() : faucet === 'none' ? '' : 'inherit';
+  if (faucet === 'custom') {
+    if (!el('faucet-url').reportValidity()) return;
+    if (el('faucet-auth').value === 'none') params.faucet_envelope = '';
+    if (el('faucet-auth').value === 'set' &&
+        (!el('faucet-user').reportValidity() || !el('faucet-pass').reportValidity())) return;
+  }
   changeNetwork('save-network', params);
 };
 el('network-editor').onkeydown = event => {
