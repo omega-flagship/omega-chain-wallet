@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .faucets import basic_login, faucet_endpoint
 from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
-from .validation import WalletChanged, WalletError, _name
+from .validation import WalletChanged, WalletError, WalletPartlyChanged, _name
 
 
 def wallet_revision(entries):
@@ -577,19 +577,22 @@ class Wallet:
                 _write_networks(vault, profiles, self.owner)
             return key
 
-    def remove_network(self, key, *, revision, swarm=None, visible_minds=None):
+    def remove_network(self, key, *, revision, swarm=None, members=None):
         """Remove an unassigned profile.
 
-        A member may pass the swarm they own and its visible minds. A reference from
-        a mind no longer visible there to the member's own profile is then detached:
-        the mind's network is cleared and its signer set to No assignment, so it cannot
-        fall back to another signer if it returns. Other references still refuse removal.
+        A member may pass the swarm they own and its current minds (Hive's full member list, not
+        the visibility-filtered one, so a hidden live mind still counts as present). References
+        there from minds that left the swarm to the member's own profile are then detached: the
+        mind's network is cleared and its signer set to No assignment, so it cannot fall back to
+        another signer if it returns. A departed mind holding another owner's signer is left as it
+        is. The detach is saved even when another reference keeps the profile, so the owner can
+        clear one swarm at a time; the profile is removed once no reference remains.
         """
         key = profile_id(key)
         stale_file = None
-        if swarm is not None and self.owner is not None and visible_minds is not None:
+        if swarm is not None and self.owner is not None and members is not None:
             stale_file = _assignment_file(swarm)
-            visible_minds = set(visible_minds)
+            members = set(members)
         if self.owner is not None and not key.startswith(PERSONAL_PREFIX):
             raise WalletError("Only the Hive local operator can remove shared networks.")
         if key == HOST:
@@ -599,22 +602,29 @@ class Wallet:
             profiles = _networks(vault, self.owner)
             if revision != network_revision(profiles) or key not in profiles:
                 raise WalletChanged("Networks changed. Refresh and try again.")
-            detached = None
-            for filename in os.listdir(vault):
-                if re.fullmatch(r"swarm-[0-9a-f]{64}\.json", filename):
-                    settings = _read_assignments(vault, filename)
-                    if filename == stale_file:
-                        stale = [m for m, n in settings.mind_networks.items() if n == key and m not in visible_minds]
-                        if stale and all(settings.minds.get(m) in (None, NO_ASSIGNMENT)
-                                         or _key_owner(vault, settings.minds[m]) == self.owner for m in stale):
-                            for mind in stale:
-                                del settings.mind_networks[mind]
-                                settings.minds[mind] = NO_ASSIGNMENT
-                            detached = settings
-                    if key == settings.network or key in settings.mind_networks.values():
-                        raise WalletError("This network is assigned. Clear its assignments before removing it.")
-            if detached is not None:
-                _write_assignments(vault, detached)
+            # Read every swarm file before saving anything: an unreadable one refuses with nothing changed.
+            swarms = [_read_assignments(vault, filename) for filename in sorted(os.listdir(vault))
+                      if re.fullmatch(r"swarm-[0-9a-f]{64}\.json", filename)]
+            detached = False
+            assigned = False
+            for settings in swarms:
+                if _assignment_file(settings.swarm) == stale_file:
+                    stale = [m for m, n in settings.mind_networks.items() if n == key and m not in members
+                             and (settings.minds.get(m) in (None, NO_ASSIGNMENT)
+                                  or _key_owner(vault, settings.minds[m]) == self.owner)]
+                    for mind in stale:
+                        del settings.mind_networks[mind]
+                        settings.minds[mind] = NO_ASSIGNMENT
+                    if stale:
+                        _write_assignments(vault, settings)
+                        detached = True
+                if key == settings.network or key in settings.mind_networks.values():
+                    assigned = True
+            if assigned:
+                if detached:
+                    raise WalletPartlyChanged("Minds that left this swarm no longer use this network, but it is still "
+                                      "assigned. Clear its other assignments before removing it.")
+                raise WalletError("This network is assigned. Clear its assignments before removing it.")
             del profiles[key]
             _write_networks(vault, profiles, self.owner)
 
@@ -647,15 +657,20 @@ class Wallet:
             if public not in (None, NO_ASSIGNMENT) and (not _exists(vault, public + ".owk")
                                                        or _key_owner(vault, public) != self.owner):
                 raise WalletError("The selected signer is absent from the wallet.")
+            # No assignment never signs, so it never needs a working connection: a retired or
+            # previous owner's network must not keep the owner from disabling signing.
             if network is _KEEP:
                 previous = settings.mind_networks.get(mind, settings.network)
-                if previous and previous.startswith(PERSONAL_PREFIX):
+                if public != NO_ASSIGNMENT and previous and previous.startswith(PERSONAL_PREFIX):
                     resolve_network(_networks(vault, self.owner), previous)
             else:
                 profiles = _networks(vault, self.owner)
                 if networks_revision is not None and networks_revision != network_revision(profiles):
                     raise WalletChanged("Networks changed. Refresh and try again.")
-                if network is not None:
+                if network is not None and public == NO_ASSIGNMENT:
+                    if profile_id(network) not in profiles:
+                        raise WalletError("Choose a saved network.")
+                elif network is not None:
                     resolve_network(profiles, network)
                 if mind is None:
                     settings.network = network
