@@ -54,7 +54,7 @@
         </div>
       </section>
       <p id="notice" role="status"></p>
-      <div class="list-heading"><h3>Signers</h3><span id="count" class="chip" hidden></span></div>
+      <div class="list-heading"><h3 id="signers-heading">Signers</h3><span id="count" class="chip" hidden></span></div>
       <div id="empty-state" class="state-card" hidden>
         <span class="state-icon" aria-hidden="true">✓</span>
         <h3>No signers yet</h3>
@@ -97,7 +97,7 @@
       </nav>
     </section>
     <section role="tabpanel" id="panel-networks" aria-labelledby="tab-networks" hidden>
-      <p id="network-access" hidden>Sign in as the Hive local operator to manage networks.</p>
+      <p id="network-access" hidden>Sign in to view wallet networks.</p>
       <div id="network-controls" hidden>
         <div class="actions"><button id="add-network" class="primary">Add network</button></div>
         <section id="network-editor" class="card" aria-labelledby="network-title" hidden>
@@ -113,7 +113,20 @@
             <label>Observer URL<input id="network-observer" type="url" required autocomplete="off" placeholder="http://127.0.0.1:40453"></label>
             <label>Validator URL<input id="network-validator" type="url" required autocomplete="off" placeholder="http://127.0.0.1:40413"></label>
           </div>
-          <small>Use local HTTP node endpoints or the ASI public testnet RPC and validator.</small>
+          <small id="network-endpoint-hint">Use local HTTP node endpoints or the ASI public testnet RPC and validator.</small>
+          <div class="network-fields">
+            <label>Faucet<select id="faucet-mode">
+              <option value="inherit">Hive default (ASI public testnet)</option>
+              <option value="none">No faucet</option><option value="custom">Custom faucet</option>
+            </select></label>
+            <label id="faucet-url-field" hidden>Faucet URL<input id="faucet-url" type="url" required maxlength="1024" autocomplete="off" placeholder="https://faucet.example/api/transfer"></label>
+            <label id="faucet-auth-field" hidden>Faucet authentication<select id="faucet-auth">
+              <option value="none">No authentication</option><option value="keep" hidden>Keep saved login</option>
+              <option value="set">Set username and password</option>
+            </select></label>
+            <label id="faucet-user-field" hidden>Faucet username<input id="faucet-user" required maxlength="512" autocomplete="off" spellcheck="false"></label>
+            <label id="faucet-pass-field" hidden>Faucet password<input id="faucet-pass" type="password" required maxlength="512" autocomplete="new-password"></label>
+          </div>
           <div class="actions"><button id="save-network" type="button" class="primary">Save network</button><button type="button" id="cancel-network">Cancel</button><button type="button" id="restore-network" hidden>Use Hive settings</button></div>
         </section>
         <p id="network-feedback" role="alert"></p><p id="network-notice" role="status"></p>
@@ -139,7 +152,7 @@
       </template>
     </section>
     <section role="tabpanel" id="panel-assignments" aria-labelledby="tab-assignments" hidden>
-      <p id="assignment-access" hidden>Open ASI:chain Wallet in a swarm as the Hive local operator to manage assignments.</p>
+      <p id="assignment-access" hidden>Open the wallet in a swarm to view its assignments.</p>
       <div id="assignments" hidden>
         <p id="assignment-swarm" class="chip"></p>
         <p id="assignment-notice" role="status"></p>

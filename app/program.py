@@ -2,15 +2,19 @@
 import asyncio
 import base64
 import binascii
+import json
 import re
 from functools import wraps
 from threading import Lock
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
-from omega_chain_wallet.networks import NetworkProfile
+from omega_chain_wallet.faucets import basic_login, faucet_endpoint
+from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile, resolve_network
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
 
 
@@ -18,6 +22,10 @@ from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError
 _recipient = None
 _recipient_lock = Lock()
 _OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+
+_FAUCET_OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
+                            label=b"omega-chain-wallet/faucet-login/v1")
 
 
 def _import_recipient():
@@ -37,11 +45,13 @@ def describe():
                 {"id": "rename", "label": "Rename signer", "applies_to": ["public-key"], "params": {"name": name}},
                 {"id": "save-network", "label": "Save network", "applies_to": [],
                  "params": {"profile": "Saved network to edit, or empty to add", "name": "Network name",
-                            "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL"}},
+                            "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL",
+                            "faucet_url": "HTTPS faucet URL, empty to disable, or inherit",
+                            "faucet_envelope": "Encrypted faucet login, or empty for anonymous requests"}},
                 {"id": "remove-network", "label": "Remove network", "applies_to": [],
                  "params": {"profile": "Unused saved network"}},
-                {"id": "request-faucet", "label": "Request testnet ASI", "applies_to": [],
-                 "params": {"profile": "ASI public testnet network", "signer": "Registered public key"}},
+                {"id": "request-faucet", "label": "Request faucet funds", "applies_to": [],
+                 "params": {"profile": "Saved network with a faucet", "signer": "Registered public key"}},
                 {"id": "assign", "label": "Set wallet assignment", "applies_to": [],
                  "params": {"mind": "Target mind in this swarm, or empty for the swarm default",
                             "network": "Saved network, or empty to inherit",
@@ -54,6 +64,21 @@ def describe():
 def _operator(identity, kind):
     return (isinstance(identity, dict) and identity.get("kind") == kind
             and identity.get("local_operator") is True and identity.get("route") == "operator")
+
+
+def _member(identity, swarm):
+    if (not swarm or not isinstance(identity, dict) or identity.get("swarm_id") != swarm
+            or identity.get("kind") != "person" or identity.get("local_operator") is not False
+            or identity.get("route") != "operator" or identity.get("role") not in ("member", "admin")):
+        return None
+    principal = identity.get("principal")
+    if isinstance(principal, str) and principal.startswith("user:") and principal not in ("user:", "user:operator"):
+        return principal
+    return None
+
+
+def _owns_swarm(ctx, principal):
+    return principal is not None and (getattr(ctx, "swarm", None) or {}).get("owner") == principal
 
 
 def _off_loop(fn):
@@ -74,21 +99,24 @@ def view(ctx, focus, stage):
     balances = re.fullmatch(r"balances-([1-9][0-9]{0,8})", focus or "")
     viewer = getattr(ctx, "viewer", None)
     swarm = getattr(ctx, "swarm_id", None)
+    operator = _operator(viewer, "operator")
+    principal = _member(viewer, swarm)
     assignments = None
     profiles = None
     named_keys = set()
     try:
-        wallet = Wallet.from_env()
-        if _operator(viewer, "operator"):
+        wallet = Wallet.from_env(principal=principal)
+        if operator or principal:
             profiles = wallet.networks()
+        if operator:
             host_network = NetworkProfile.host().fields()
-        if profiles is not None and swarm and viewer.get("swarm_id") == swarm:
+        if swarm and (operator or _owns_swarm(ctx, principal)) and viewer.get("swarm_id") == swarm:
             settings = wallet.assignments(swarm)
             minds = [{"id": m["id"], "name": m["name"], "signer": settings.minds.get(m["id"]),
                       "network": settings.mind_networks.get(m["id"])}
                      for m in ctx.agents()]
             assignments = {"swarm": swarm, "name": ctx.swarm["name"], "default": settings.default,
-                           "network": settings.network, "minds": minds}
+                           "network": settings.network, "minds": minds, "can_edit_default": operator}
             named_keys.update(m["signer"] for m in minds if m["signer"])
             if settings.default:
                 named_keys.add(settings.default)
@@ -107,14 +135,23 @@ def view(ctx, focus, stage):
 
     root = {"id": "wallet", "kind": "wallet", "label": "Signers", "page": page.number,
             "pages": page.pages, "count": page.count}
-    if _operator(getattr(ctx, "viewer", None), "operator"):
+    if principal:
+        root["personal_wallet"] = True
+    if operator or principal:
         der = _import_recipient().public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         root["import_recipient"] = base64.b64encode(der).decode("ascii")
     revision = f"{page.revision}/{page.number}"
     if profiles is not None:
-        root["host_network"] = host_network
-        root["networks"] = [{"id": key, **profile.fields()} for key, profile in profiles.items()]
+        if operator:
+            root["host_network"] = host_network
+        root["networks"] = []
+        for key, profile in profiles.items():
+            editable = operator or key.startswith(PERSONAL_PREFIX)
+            fields = profile.fields() if editable else {"name": profile.name, "chain": profile.chain, "shard": profile.shard}
+            if editable:
+                fields.update(faucet_url=profile.faucet_url, has_faucet_login=bool(profile.faucet_auth))
+            root["networks"].append({"id": key, "editable": editable, **fields})
         revision += f"/{network_revision(profiles)}"
         if balances:
             root["balances"] = balance_page(page, profiles, int(balances[1]))
@@ -142,10 +179,45 @@ def _open_envelope(envelope):
         raise WalletError("Could not open the import. Refresh the wallet and enter the key again.") from None
 
 
+def _faucet_options(fields, revision, profile_id):
+    options = {}
+    if "faucet_url" in fields:
+        url = fields.pop("faucet_url")
+        if url == "inherit":
+            options["faucet_url"] = None
+        else:
+            options["faucet_url"] = faucet_endpoint(url) if url != "" else ""
+    if "faucet_envelope" not in fields:
+        return options
+    envelope = fields.pop("faucet_envelope")
+    if envelope == "":
+        options["faucet_login"] = None
+        return options
+    if not options.get("faucet_url") or not isinstance(envelope, str) or len(envelope) > 4096:
+        raise WalletError("Use the network editor to set a faucet login.")
+    try:
+        wrapped, payload = (base64.b64decode(part, validate=True) for part in envelope.split("."))
+        aes_key = _import_recipient().decrypt(wrapped, _FAUCET_OAEP)
+        binding = f"{revision}\n{profile_id}\n{url}".encode()
+        login = json.loads(AESGCM(aes_key).decrypt(payload[:12], payload[12:], binding))
+        if not isinstance(login, list) or len(login) != 2:
+            raise ValueError
+        options["faucet_login"] = basic_login(*login)
+    except (ValueError, InvalidTag, RecursionError):
+        raise WalletError("Could not open the faucet login. Refresh and re-enter both fields.") from None
+    return options
+
+
 @_off_loop
 def act(ctx, action, items, params):
-    if not _operator(getattr(ctx, "actor", None), "person") or getattr(ctx, "read_only", False):
-        return {"status": "refused", "message": "Only the Hive local operator can manage this wallet."}
+    actor = getattr(ctx, "actor", None)
+    swarm = getattr(ctx, "swarm_id", None)
+    operator = _operator(actor, "person")
+    principal = _member(actor, swarm)
+    if getattr(ctx, "read_only", False) or not (operator or principal):
+        return {"status": "refused", "message": "Sign in to manage your wallet."}
+    if action == "assign" and not operator and not _owns_swarm(ctx, principal):
+        return {"status": "refused", "message": "Open a swarm you own to assign your signer to a mind."}
     revision = params.get("base_revision")
     pattern = r"([0-9a-f]{64})/[1-9][0-9]*(?:/([0-9a-f]{64})(?:/([0-9a-f]{64})/[0-9a-f]{20})?)?(?:/balances-[0-9a-f]{64})?"
     match = re.fullmatch(pattern, revision) if isinstance(revision, str) else None
@@ -155,7 +227,7 @@ def act(ctx, action, items, params):
     name = params.get("name", "")
     detail = {}
     try:
-        wallet = Wallet.from_env()
+        wallet = Wallet.from_env(principal=principal)
         if action == "request-faucet" and not items:
             if set(params) != {"base_revision", "profile", "signer"}:
                 raise WalletError("Choose a saved signer and testnet network.")
@@ -171,7 +243,10 @@ def act(ctx, action, items, params):
             profile = params["profile"]
             if not isinstance(profile, str) or profile not in profiles:
                 raise WalletError("Choose a saved network.")
-            return {"status": "done", "detail": {"deploy_id": request_faucet(profiles[profile], key)}}
+            selected = resolve_network(profiles, profile)
+            deploy_id = request_faucet(selected, key, principal=principal, login=wallet.faucet_login(profile, selected),
+                                       personal_url=profile.startswith(PERSONAL_PREFIX))
+            return {"status": "done", "detail": {"deploy_id": deploy_id}}
         if action in ("save-network", "remove-network") and not items:
             if not match[2]:
                 raise WalletChanged("Refresh the network list before editing.")
@@ -179,12 +254,17 @@ def act(ctx, action, items, params):
             if action == "remove-network":
                 if fields:
                     raise WalletError("Choose a saved network to remove.")
-                wallet.remove_network(params.get("profile"), revision=match[2])
+                stale = {}
+                if principal and swarm and ctx.actor.get("swarm_id") == swarm and _owns_swarm(ctx, principal):
+                    # The owner can detach references to their own profile from minds no longer in this swarm.
+                    stale = {"swarm": swarm, "visible_minds": [m["id"] for m in ctx.agents()]}
+                wallet.remove_network(params.get("profile"), revision=match[2], **stale)
                 return {"status": "done", "message": "Network removed."}
-            key = wallet.save_network(params.get("profile") or None, fields, revision=match[2])
+            profile = params.get("profile") or ""
+            options = _faucet_options(fields, params["base_revision"], profile)
+            key = wallet.save_network(profile or None, fields, revision=match[2], **options)
             return {"status": "done", "detail": {"profile": key}, "message": "Network saved."}
         if action == "assign" and not items:
-            swarm = getattr(ctx, "swarm_id", None)
             if not swarm or ctx.actor.get("swarm_id") != swarm or not match[3]:
                 raise WalletError("Open the wallet in the swarm you want to configure.")
             if set(params) - {"base_revision", "mind", "signer", "network"} or not isinstance(params.get("signer"), str):

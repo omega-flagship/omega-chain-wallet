@@ -1,7 +1,7 @@
 {
   "id": "omega-chain-wallet",
   "name": "ASI:chain Wallet",
-  "version": "0.7.1",
+  "version": "0.10.0",
   "contract": "0.1",
   "module": "program.py",
   "description": "Manage ASI:chain signers, network connections and swarm or mind assignments.",

@@ -53,7 +53,7 @@ function renderSignerTools() {
   const empty = signerCount === 0 && !mode;
   el('empty-state').hidden = !empty;
   el('empty-hint').textContent = recipient ? 'Generate a key or import one you already have.' :
-    'The Hive local operator can add a signer.';
+    'Sign in to add a signer.';
   const location = el(empty ? 'empty-actions' : 'signer-tools');
   if (el('actions').parentElement !== location) location.append(el('actions'));
 }
@@ -115,8 +115,10 @@ function assignedNetwork() {
 }
 
 function assignmentChanged() {
-  return editingMind !== null && assignments && (el('assignment-signer').value !== assignedSigner() ||
-    el('assignment-network').value !== assignedNetwork());
+  const signer = el('assignment-signer');
+  return editingMind !== null && assignments && signer.selectedOptions.length > 0 &&
+    !signer.selectedOptions[0].disabled &&
+    (signer.value !== assignedSigner() || el('assignment-network').value !== assignedNetwork());
 }
 
 function networkName(key) {
@@ -156,7 +158,8 @@ function renderAssignmentTable() {
     if (key === NO_ASSIGNMENT) {
       wallet.textContent = 'No assignment';
     } else if (key) {
-      wallet.textContent = signerName(key) || 'Unnamed signer';
+      const known = pageSigners.has(key) || Object.hasOwn(assignments.signer_names, key);
+      wallet.textContent = signerName(key) || (known ? 'Unnamed signer' : 'Assigned signer');
       const publicKey = document.createElement('small');
       publicKey.textContent = shortKey(key);
       publicKey.title = key;
@@ -178,7 +181,7 @@ function renderAssignmentTable() {
     assign.setAttribute('aria-label', 'Assign to ' + label);
     assign.setAttribute('aria-haspopup', 'dialog');
     assign.onclick = () => openAssignment(mindId, label);
-    action.append(assign);
+    if (mindId || assignments.can_edit_default) action.append(assign);
     row.append(subject, wallet, network, action);
     rows.append(row);
   }
@@ -193,7 +196,7 @@ function renderAssignmentTable() {
 }
 
 function openAssignment(mindId, label) {
-  if (busy || !assignments) return;
+  if (busy || !assignments || (!mindId && !assignments.can_edit_default)) return;
   editingMind = mindId;
   clearAssignmentMessages();
   el('assignment-title').textContent = 'Assign to ' + label;
@@ -227,15 +230,24 @@ function renderAssignmentChoices() {
   const current = assignedSigner();
   const inherit = assignments.default ? signerLabel(assignments.default) : 'app fallback';
   const emptyLabel = editingMind ? 'Use swarm default · ' + inherit : 'Use app fallback';
-  select.replaceChildren(new Option(emptyLabel, ''), new Option('No assignment', NO_ASSIGNMENT));
+  const empty = new Option(assignments.can_edit_default ? emptyLabel : 'Choose your signer', '');
+  empty.disabled = !assignments.can_edit_default;
+  select.replaceChildren(empty, new Option('No assignment', NO_ASSIGNMENT));
   const keys = new Set(pageSigners.keys());
-  if (current && current !== NO_ASSIGNMENT) keys.add(current);
+  if (current && Object.hasOwn(assignments.signer_names || {}, current)) keys.add(current);
   for (const key of keys) {
     const option = new Option(signerLabel(key), key);
     option.title = key;
     select.add(option);
   }
-  select.value = current;
+  if (current && current !== NO_ASSIGNMENT && !keys.has(current)) {
+    const replace = new Option('Choose a signer to replace this assignment', '');
+    replace.disabled = true;
+    select.add(replace, 0);
+    select.selectedIndex = 0;
+  } else {
+    select.value = current;
+  }
   const mind = editingMind;
   const network = el('assignment-network');
   const fallback = mind ? 'Use swarm default · ' + networkName(assignments.network) : 'Use wallet default · ' + networkName();
@@ -256,6 +268,9 @@ function renderAssignments(wallet, items) {
   assignments = wallet.assignments;
   el('assignments').hidden = !assignments;
   el('assignment-access').hidden = Boolean(assignments);
+  el('assignment-access').textContent = wallet.personal_wallet
+    ? 'Open a swarm you own to assign your signer to a mind.'
+    : 'Open the wallet in a swarm to view its assignments.';
   if (!assignments) return;
   pageSigners = new Map(items.filter(i => i.kind === 'public-key').map(i => [i.public_key, i.name]));
   el('assignment-swarm').textContent = 'Swarm · ' + assignments.name;
@@ -274,8 +289,24 @@ function clearNetworkMessages() {
   el('network-notice').textContent = '';
 }
 
+function updateFaucetFields() {
+  const custom = el('faucet-mode').value === 'custom';
+  const profile = networks.find(network => network.id === editingProfile);
+  const auth = el('faucet-auth');
+  const keep = auth.querySelector('[value="keep"]');
+  keep.hidden = !custom || !profile?.has_faucet_login || el('faucet-url').value.trim() !== profile.faucet_url;
+  if (!custom || (auth.value === 'keep' && keep.hidden)) auth.value = 'none';
+  const enterLogin = custom && auth.value === 'set';
+  el('faucet-url-field').hidden = el('faucet-auth-field').hidden = !custom;
+  el('faucet-user-field').hidden = el('faucet-pass-field').hidden = !enterLogin;
+  if (!enterLogin) el('faucet-user').value = el('faucet-pass').value = '';
+}
+
 function closeNetworkEditor() {
   editingProfile = null;
+  el('faucet-mode').value = 'inherit';
+  el('faucet-url').value = '';
+  updateFaucetFields();
   el('network-editor').hidden = true;
   el('network-preset').value = 'local';
   for (const field of networkFields) el('network-' + field).value = '';
@@ -291,11 +322,11 @@ function applyPreset() {
 }
 
 function editNetwork(profile) {
-  if (busy) return;
+  if (busy || !networks.length || (profile && !profile.editable)) return;
   closeNetworkEditor();
   clearNetworkMessages();
   editingProfile = profile?.id || null;
-  el('network-title').textContent = profile ? 'Edit network' : 'Add network';
+  el('network-title').textContent = profile ? 'Edit network' : hostNetwork ? 'Add network' : 'Add personal network';
   el('preset-label').hidden = Boolean(profile);
   el('network-edit-hint').hidden = !profile;
   el('network-edit-hint').textContent = profile?.id === 'host'
@@ -304,7 +335,11 @@ function editNetwork(profile) {
   el('restore-network').hidden = profile?.id !== 'host';
   if (profile) {
     for (const field of networkFields) el('network-' + field).value = profile[field];
+    el('faucet-mode').value = profile.faucet_url == null ? 'inherit' : profile.faucet_url ? 'custom' : 'none';
+    el('faucet-url').value = profile.faucet_url || '';
+    el('faucet-auth').value = profile.has_faucet_login ? 'keep' : 'none';
   } else applyPreset();
+  updateFaucetFields();
   el('network-editor').hidden = false;
   el('network-name').focus();
 }
@@ -314,6 +349,9 @@ function renderNetworks(profiles) {
   el('network-count').textContent = String(networks.length);
   el('network-access').hidden = Boolean(profiles);
   el('network-controls').hidden = !profiles;
+  el('network-endpoint-hint').textContent = hostNetwork
+    ? 'Use local HTTP node endpoints or the ASI public testnet RPC and validator.'
+    : 'Use a preset or a local observer and validator pair configured by the Hive operator.';
   const list = el('networks');
   list.replaceChildren();
   for (const profile of networks) {
@@ -323,40 +361,43 @@ function renderNetworks(profiles) {
     const title = document.createElement('strong');
     title.textContent = profile.name;
     head.append(title);
-    if (profile.id === 'host') {
+    if (profile.id === 'host' || !hostNetwork) {
       const note = document.createElement('small');
-      note.textContent = ' · Wallet default';
+      note.textContent = profile.id === 'host' ? ' · Wallet default' : profile.editable ? ' · Personal' : ' · Shared';
       title.append(note);
     }
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    const edit = document.createElement('button');
-    edit.id = 'edit-network-' + profile.id;
-    edit.textContent = 'Edit';
-    edit.setAttribute('aria-label', 'Edit ' + profile.name);
-    edit.onclick = () => editNetwork(profile);
-    actions.append(edit);
-    if (profile.id !== 'host') {
-      const remove = document.createElement('button');
-      remove.textContent = 'Remove';
-      remove.onclick = () => {
-        closeNetworkEditor();
-        clearNetworkMessages();
-        const confirm = document.createElement('button');
-        const cancel = document.createElement('button');
-        confirm.textContent = 'Confirm removal';
-        cancel.textContent = 'Cancel';
-        confirm.onclick = () => changeNetwork('remove-network', {profile: profile.id});
-        cancel.onclick = () => { actions.replaceChildren(edit, remove); remove.focus(); };
-        actions.replaceChildren(confirm, cancel);
-        cancel.focus();
-      };
-      actions.append(remove);
+    if (profile.editable) {
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const edit = document.createElement('button');
+      edit.id = 'edit-network-' + profile.id;
+      edit.textContent = 'Edit';
+      edit.setAttribute('aria-label', 'Edit ' + profile.name);
+      edit.onclick = () => editNetwork(profile);
+      actions.append(edit);
+      if (profile.id !== 'host') {
+        const remove = document.createElement('button');
+        remove.textContent = 'Remove';
+        remove.onclick = () => {
+          closeNetworkEditor();
+          clearNetworkMessages();
+          const confirm = document.createElement('button');
+          const cancel = document.createElement('button');
+          confirm.textContent = 'Confirm removal';
+          cancel.textContent = 'Cancel';
+          confirm.onclick = () => changeNetwork('remove-network', {profile: profile.id});
+          cancel.onclick = () => { actions.replaceChildren(edit, remove); remove.focus(); };
+          actions.replaceChildren(confirm, cancel);
+          cancel.focus();
+        };
+        actions.append(remove);
+      }
+      head.append(actions);
     }
-    head.append(actions);
     const details = document.createElement('dl');
     for (const [label, value] of [['Chain / shard', profile.chain + ' / ' + profile.shard],
       ['Observer', profile.observer], ['Validator', profile.validator]]) {
+      if (value === undefined) continue;
       const key = document.createElement('dt');
       const detail = document.createElement('dd');
       key.textContent = label;
@@ -374,6 +415,13 @@ async function changeNetwork(action, params) {
   clearNetworkMessages();
   setBusy(true);
   try {
+    if (action === 'save-network' && el('faucet-mode').value === 'custom' && el('faucet-auth').value === 'set') {
+      if (!globalThis.crypto?.subtle) throw new Error('Use HTTPS or localhost to encrypt the faucet login.');
+      const login = sealFaucetLogin(params);
+      el('faucet-user').value = el('faucet-pass').value = '';
+      params.faucet_envelope = await login;
+      if (version !== contextVersion) return;
+    }
     const result = await request('act', {action, items: [], params, base_revision: revision});
     if (version !== contextVersion) return;
     if (result?.status === 'stale') {
@@ -478,7 +526,7 @@ function renderBalances(data, allowed) {
   list.replaceChildren();
   el('balance-pages').hidden = !data || data.pages <= 1;
   if (!data) {
-    el('balance-status').textContent = allowed ? '' : 'Sign in as the Hive local operator to view network balances.';
+    el('balance-status').textContent = allowed ? '' : 'Sign in to view your balances.';
     return;
   }
   balancePage = data.number;
@@ -496,7 +544,7 @@ function renderBalances(data, allowed) {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = 'Faucet';
-      button.setAttribute('aria-label', 'Request testnet ASI for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
+      button.setAttribute('aria-label', 'Request faucet funds for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
       button.onclick = () => claimFaucet(balance);
       action.append(button);
     } else {
@@ -513,7 +561,7 @@ async function claimFaucet(balance) {
   const version = contextVersion;
   const feedback = el('balance-feedback');
   const label = balance.name || shortKey(balance.key);
-  feedback.textContent = 'Requesting testnet ASI for ' + label + '…';
+  feedback.textContent = 'Requesting faucet funds for ' + label + '…';
   feedback.removeAttribute('data-error');
   setBusy(true);
   try {
@@ -546,6 +594,7 @@ function render(graph) {
   page = wallet.page;
   revision = graph.revision;
   recipient = wallet.import_recipient;
+  el('signers-heading').textContent = wallet.personal_wallet ? 'My signers' : 'Signers';
   el('actions').hidden = !recipient;
   hostNetwork = wallet.host_network;
   renderNetworks(wallet.networks);
@@ -629,15 +678,36 @@ async function load(focus) {
   }
 }
 
+async function encryptForHost(bytes, label) {
+  const der = Uint8Array.from(atob(recipient), char => char.charCodeAt(0));
+  const key = await crypto.subtle.importKey('spki', der, {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['encrypt']);
+  const encrypted = await crypto.subtle.encrypt({name: 'RSA-OAEP', label}, key, bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(encrypted)));
+}
+
 async function seal(value) {
   const secret = Uint8Array.from(value.match(/../g), pair => parseInt(pair, 16));
   try {
-    const der = Uint8Array.from(atob(recipient), char => char.charCodeAt(0));
-    const key = await crypto.subtle.importKey('spki', der, {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['encrypt']);
-    const encrypted = await crypto.subtle.encrypt({name: 'RSA-OAEP'}, key, secret);
-    return btoa(String.fromCharCode(...new Uint8Array(encrypted)));
+    return await encryptForHost(secret);
   } finally {
     secret.fill(0);
+  }
+}
+
+async function sealFaucetLogin(params) {
+  const text = new TextEncoder();
+  const data = text.encode(JSON.stringify([el('faucet-user').value, el('faucet-pass').value]));
+  const binding = text.encode([revision, params.profile, params.faucet_url].join('\n'));
+  const aes = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  try {
+    const wrapped = await encryptForHost(aes, text.encode('omega-chain-wallet/faucet-login/v1'));
+    const key = await crypto.subtle.importKey('raw', aes, 'AES-GCM', false, ['encrypt']);
+    const encrypted = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: binding}, key, data);
+    return wrapped + '.' + btoa(String.fromCharCode(...iv, ...new Uint8Array(encrypted)));
+  } finally {
+    aes.fill(0);
+    data.fill(0);
   }
 }
 
@@ -811,15 +881,27 @@ el('cancel-network').onclick = () => {
 el('restore-network').onclick = () => {
   if (editingProfile !== 'host' || !hostNetwork) return;
   for (const field of networkFields) el('network-' + field).value = hostNetwork[field];
+  el('faucet-mode').value = 'inherit';
+  el('faucet-url').value = '';
+  updateFaucetFields();
   clearNetworkMessages();
 };
 el('network-preset').onchange = applyPreset;
+el('faucet-mode').onchange = el('faucet-auth').onchange = el('faucet-url').oninput = updateFaucetFields;
 el('save-network').onclick = () => {
   for (const field of networkFields) {
     if (!el('network-' + field).reportValidity()) return;
   }
   const params = {profile: editingProfile || ''};
   for (const field of networkFields) params[field] = el('network-' + field).value.trim();
+  const faucet = el('faucet-mode').value;
+  params.faucet_url = faucet === 'custom' ? el('faucet-url').value.trim() : faucet === 'none' ? '' : 'inherit';
+  if (faucet === 'custom') {
+    if (!el('faucet-url').reportValidity()) return;
+    if (el('faucet-auth').value === 'none') params.faucet_envelope = '';
+    if (el('faucet-auth').value === 'set' &&
+        (!el('faucet-user').reportValidity() || !el('faucet-pass').reportValidity())) return;
+  }
   changeNetwork('save-network', params);
 };
 el('network-editor').onkeydown = event => {

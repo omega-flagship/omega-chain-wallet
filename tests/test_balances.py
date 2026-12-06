@@ -1,4 +1,7 @@
+import base64
+import json
 import os
+import socket
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -7,8 +10,11 @@ from unittest.mock import patch
 import httpx
 from app import program
 from coincurve import PrivateKey
-from omega_chain_wallet import Wallet, network_revision
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from omega_chain_wallet import Wallet, WalletError, network_revision
 from omega_chain_wallet import balances
+from omega_chain_wallet.faucets import public_destination
 from omega_chain_wallet.networks import PUBLIC_RPC
 
 ENV = {"TESTNET_FAUCET_URL": "https://faucet.invalid/", "TESTNET_FAUCET_USER": "unit-user",
@@ -62,6 +68,114 @@ class BalanceTests(unittest.TestCase):
     def claim(self, revision, **changes):
         return program.act(self.ctx, "request-faucet", [], {"base_revision": revision,
                            "profile": "host", "signer": self.key} | changes)
+
+    def save_faucet(self, url, *, login=None, clear=False, key="host", change=None, envelope_url=None):
+        graph = program.view(self.ctx, None, "unfold")
+        fields = self.wallet.networks()["host"].fields() | (change or {})
+        params = dict(fields, profile=key, faucet_url=url, base_revision=graph["revision"])
+        if clear:
+            params["faucet_envelope"] = ""
+        if login:
+            public = serialization.load_der_public_key(base64.b64decode(graph["items"][0]["import_recipient"]))
+            aes, nonce = os.urandom(32), os.urandom(12)
+            binding = "\n".join((graph["revision"], key, envelope_url or url)).encode()
+            payload = nonce + AESGCM(aes).encrypt(nonce, json.dumps(login).encode(), binding)
+            params["faucet_envelope"] = ".".join(base64.b64encode(x).decode() for x in
+                                                  (public.encrypt(aes, program._FAUCET_OAEP), payload))
+        return program.act(self.ctx, "save-network", [], params)
+
+    def test_custom_login_is_private_persistent_and_bound_to_the_url(self):
+        url = "https://private-faucet.invalid"
+        login = ["fixture-user", "fixture-password"]
+        self.assertEqual(self.save_faucet(url, login=login)["status"], "done")
+        visible = self.view()
+        profile = visible["items"][0]["networks"][0]
+        self.assertEqual(profile["faucet_url"], url + "/api/transfer")
+        self.assertTrue(profile["has_faucet_login"])
+        record = (self.wallet.vault / "network-default.json").read_text()
+        self.assertEqual(set(json.loads(record)), {"name", "faucet_url", "faucet_auth"})
+        for value in login:
+            self.assertNotIn(value, json.dumps(visible))
+            self.assertNotIn(value, record)
+        self.assertNotIn("faucet_auth", profile)
+        self.assertEqual(self.save_faucet(profile["faucet_url"], change={"name": "Trading"})["status"], "done")
+        self.assertEqual(self.claim(self.view()["revision"])["status"], "done")
+        req, = (r for r in self.calls if r.method == "POST")
+        self.assertEqual(str(req.url), url + "/api/transfer")
+        self.assertEqual(req.headers["Authorization"], "Basic " + base64.b64encode(b":".join(s.encode() for s in login)).decode())
+        self.assertFalse(any("Authorization" in r.headers for r in self.calls if r.method == "GET"))
+        self.assertEqual(self.save_faucet("https://another.invalid", login=login, envelope_url=url)["status"], "refused")
+        self.assertEqual(self.save_faucet("https://another.invalid")["status"], "done")
+        self.assertFalse(self.view()["items"][0]["networks"][0]["has_faucet_login"])
+        balances._claims.clear()
+        self.assertEqual(self.claim(self.view()["revision"])["status"], "done")
+        self.assertNotIn("Authorization", self.calls[-1].headers)
+
+    def test_anonymous_inherited_and_disabled_faucets(self):
+        with patch.dict(os.environ, {"TESTNET_FAUCET_USER": "", "TESTNET_FAUCET_PASS": ""}):
+            self.assertTrue(self.view()["items"][0]["balances"]["rows"][0]["faucet"])
+            self.assertEqual(self.claim(self.view()["revision"])["status"], "done")
+            self.assertNotIn("Authorization", self.calls[-1].headers)
+        with patch.dict(os.environ, {"TESTNET_FAUCET_PASS": ""}):
+            self.assertFalse(self.view()["items"][0]["balances"]["rows"][0]["faucet"])
+        balances._claims.clear()
+        self.assertEqual(self.save_faucet("")["status"], "done")
+        self.assertFalse(self.view()["items"][0]["balances"]["rows"][0]["faucet"])
+        self.assertEqual(self.claim(self.view()["revision"])["status"], "refused")
+        self.assertEqual(self.save_faucet("inherit")["status"], "done")
+        self.assertEqual(self.claim(self.view()["revision"])["status"], "done")
+        self.assertIn("Authorization", self.calls[-1].headers)
+
+    def test_network_specific_faucet_and_login_removal(self):
+        key = self.save_faucet("https://shard-faucet.invalid/api/transfer", login=["qa", "test"], key="",
+                               change={"name": "Second network"})["detail"]["profile"]
+        self.assertEqual(self.save_faucet("https://shard-faucet.invalid/api", clear=True, key=key,
+                                         change={"name": "Second network"})["status"], "done")
+        profiles = self.wallet.networks()
+        self.assertFalse(profiles[key].faucet_auth)
+        local = profiles[key].fields() | dict(chain="lab", shard="main", observer="http://127.0.0.1:40453",
+                                               validator="http://127.0.0.1:40413")
+        self.wallet.save_network(key, local, revision=network_revision(profiles))
+        with patch.object(balances, "_status", return_value={"networkId": "lab", "shardId": "main"}):
+            self.assertEqual(self.claim(self.view()["revision"], profile=key)["status"], "done")
+        self.assertEqual(str(self.calls[-1].url), "https://shard-faucet.invalid/api/transfer")
+        self.assertNotIn("authorization", self.calls[-1].headers)
+
+    def test_personal_faucets_use_public_tls_destination_and_reject_private_answers(self):
+        for addr in ("127.0.0.1", "::1", "10.0.0.2", "::ffff:127.0.0.1"):
+            with patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", (addr, 443))]), self.assertRaises(WalletError):
+                public_destination("https://faucet.example/api/transfer")
+        with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                                                       ("93.184.216.34", 8443))]):
+            target, options = public_destination("https://faucet.example:8443/path/transfer")
+        self.assertEqual(str(target), "https://93.184.216.34:8443/path/transfer")
+        self.assertEqual(options["headers"]["Host"], "faucet.example:8443")
+        self.assertEqual(options["extensions"]["sni_hostname"], "faucet.example")
+
+    def test_shared_login_stays_on_host_when_members_claim(self):
+        self.assertEqual(self.save_faucet("https://shared.invalid", login=["shared-user", "shared-pass"])["status"], "done")
+        identity = {"kind": "person", "local_operator": False, "route": "operator", "role": "member",
+                    "principal": "user:alice", "swarm_id": "alpha"}
+        self.ctx = SimpleNamespace(viewer=identity, actor=identity.copy(), swarm_id="alpha",
+                                   swarm={"name": "Shared", "owner": "user:owner"})
+        alice_key = Wallet.from_env(principal="user:alice").generate("Personal")
+        graph = self.view()
+        self.assertNotIn("faucet_url", graph["items"][0]["networks"][0])
+        self.assertNotIn("shared-pass", str(graph))
+        self.assertEqual(self.claim(graph["revision"], signer=alice_key)["status"], "done")
+        self.assertEqual(self.calls[-1].url.host, "shared.invalid")
+        self.assertEqual(self.calls[-1].headers["Authorization"], "Basic " + base64.b64encode(b"shared-user:shared-pass").decode())
+        self.assertEqual(self.save_faucet("https://another.invalid", clear=True)["status"], "refused")
+
+    def test_invalid_faucet_config_and_environment_endpoint_change(self):
+        for url in ("http://example.org", "https://user:pw@example.org", "https://example.org/?token=x"):
+            self.assertEqual(self.save_faucet(url)["status"], "refused")
+        self.assertEqual(self.save_faucet("https://example.org", login=["missing-pass", ""])["status"], "refused")
+        del os.environ["TESTNET_FAUCET_USER"]
+        del os.environ["TESTNET_FAUCET_PASS"]
+        with patch.object(balances, "dotenv_values", return_value=ENV), patch.dict(
+                os.environ, {"TESTNET_FAUCET_URL": "https://changed.invalid"}):
+            self.assertEqual(balances._faucet_settings(), ("https://changed.invalid/api", None, None))
 
     def test_exact_balance_address_and_isolated_network_failure(self):
         self.wallet.save_network(None, {"name": "Local", "chain": "local", "shard": "root",
@@ -143,6 +257,29 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(req.content, b'{"to_address":"1111PXDQTDEd4XNuX4YWoB6XeL7ssWvhePGD2XmkENkG5sHfAMW9Q"}')
         self.assertTrue(req.headers["Authorization"].startswith("Basic "))
         self.assertFalse(any("Authorization" in r.headers for r in self.calls if r.method == "GET"))
+
+    def test_member_balances_and_faucet_follow_the_account(self):
+        def member(principal):
+            identity = {"kind": "person", "local_operator": False, "route": "operator",
+                        "role": "member", "principal": principal, "swarm_id": "alpha"}
+            self.ctx = SimpleNamespace(viewer=identity, actor=identity.copy(), swarm_id="alpha",
+                                       swarm={"name": "Shared", "owner": "user:owner"})
+        member("user:alice")
+        wallet = Wallet.from_env(principal="user:alice")
+        keys = [wallet.generate("A"), wallet.generate("B")]
+        a = self.view()
+        self.assertEqual({row["key"] for row in a["items"][0]["balances"]["rows"]}, set(keys))
+        self.assertNotIn("assignments", a["items"][0])
+        self.assertEqual(self.claim(a["revision"])["status"], "refused")  # operator's signer
+        self.assertEqual(self.claim(a["revision"], signer=keys[0])["detail"], self.transfer_json)
+        self.assertEqual(self.claim(a["revision"], signer=keys[1])["status"], "refused")
+        member("user:bob")
+        other = Wallet.from_env(principal="user:bob").generate("C")
+        b = self.view()
+        self.assertEqual([r["key"] for r in b["items"][0]["balances"]["rows"]], [other])
+        self.assertEqual(self.claim(b["revision"], signer=keys[0])["status"], "refused")
+        self.assertEqual(self.claim(b["revision"], signer=other)["status"], "done")
+        self.assertEqual(len([r for r in self.calls if r.method == "POST"]), 2)
 
     def test_faucet_declines_redirects_and_mismatched_network(self):
         revision = self.view()["revision"]
