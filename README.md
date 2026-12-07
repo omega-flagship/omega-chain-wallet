@@ -16,31 +16,31 @@ Your account sees the names in your personal signer list. The host stores them i
 
 Sign in and open **Networks → Add network** to save a personal network. Choose a preset, enter a name, check the chain and shard IDs, and click **Save network**. Personal networks follow your Hive account across swarms. They appear in **Native Balances** and in the network selector when you assign your signer to a mind. You can edit your own profiles or remove them after clearing their assignments. A mind that has left a swarm you own cannot be cleared from **Assignments**. Remove the profile while that swarm is open: the wallet clears the departed mind's network and sets its signer to **No assignment**, so it cannot sign with another signer if it returns. A mind that is still in the swarm keeps its assignment, even if it is hidden from you. If another swarm still assigns the profile, the wallet keeps the profile and says so. Open that swarm and remove the profile again; it is removed once no assignment names it. Choosing **No assignment** for a mind works even if its network is no longer available.
 
-Personal profiles support the ASI public testnet, the standard local shard ports (observer 40453 and validator 40413), and local observer/validator pairs configured in shared profiles. Local addresses refer to the Hive host. If the operator retires a custom connection, edit your profile to use a current pair.
+Personal profiles support the ASI and SFI testnets, the standard local shard ports (observer 40453 and validator 40413), and local observer/validator pairs configured in shared profiles. Local addresses refer to the Hive host. If the operator retires a custom connection, edit your profile to use a current pair.
 
-In **Networks**, the local operator can see the Hive service’s configured chain, shard, observer URL and validator URL. **Add network** starts from a local shard or the ASI public testnet. Give the profile a name and save its connection settings. Local nodes use loopback HTTP. The ASI public preset pairs its HTTPS observer and validator. Adding a profile stores settings without sending a transaction.
+In **Networks**, the local operator can see the Hive service’s configured chain, shard, observer URL and validator URL. Under **Add network**, select **Custom RPC network** and enter its chain ID, shard ID, and HTTP or HTTPS observer and validator base URLs. Include any gateway path prefix. The wallet also offers local shard, ASI public testnet and SFI testnet presets. The ASI public preset pairs its HTTPS observer and validator. The SFI preset uses chain `sfi-testnet`, shard `root`, observer `http://3.68.98.65:83` and validator `http://3.68.98.65:80`. Both nodes serve the API directly at their port root. Adding a profile stores settings without sending a transaction.
 
 Profiles added by the local operator are shared with all accounts. Editing a profile applies to its assignments on their next use. Remove an unused profile from the list. Click **Edit** on a network you manage to change its name or connection settings. The **Wallet default** row starts with the Hive service’s connection. Editing only its name keeps it connected to the Hive service. Saving different connection settings changes the default used by wallet-backed actions across swarms. To follow the Hive service again, click **Edit → Use Hive settings → Save network**.
 
 ## Native balances and faucets
 
-Open **Apps → ASI:chain Wallet → Native Balances** while signed in. Each row shows the ASI address and native balance for one of your signers on one configured network. Use **Refresh** to read current balances. Larger wallets have multiple pages. The host checks the observer's network and shard, reads its published token precision, and queries `/api/balance/<address>`. If the observer omits token precision, the wallet shows exact atomic units. An unreachable observer produces an error on its own rows.
+Open **Apps → ASI:chain Wallet → Native Balances** while signed in. Choose a network above the table to read its native balances. Each row shows one signer and its wallet address. Choose 10, 20, or 50 rows per page. Changing the page size, paging, switching tabs, and refreshing the wallet reuse the balances loaded for that network. Select a different option and then return to the network for a new reading. The host checks the observer's network and shard, reads its published token precision, and queries `/api/balance/<address>`. If the observer omits token precision, the wallet shows exact atomic units. An unreachable observer produces an error on its own rows.
 
 In **Networks → Add network** or **Edit**, choose a faucet setting for the profile.
 
-- **Hive default (ASI public testnet)** uses the Hive service’s testnet faucet when the profile points to the ASI public testnet. Existing profiles use this setting.
+- **Network default** uses the Hive-configured faucet on ASI public testnet and the public faucet at `http://3.68.98.65:84/` on SFI testnet. This applies to existing profiles that inherit their faucet.
 - **No faucet** disables funding requests for this profile. Native balances are still available.
-- **Custom faucet** accepts an HTTPS site, API base, or full transfer URL. A site such as `https://faucet.example` uses `/api/transfer`. Choose **No authentication** for a public faucet or **Set username and password** for HTTP Basic authentication. Personal faucet URLs must resolve to public addresses.
+- **Custom faucet** accepts an HTTPS site, API base, or full transfer URL. SFI network profiles can also use HTTP faucet URLs, such as `http://3.68.98.65:84/`, `http://3.68.98.65:84/api`, or `http://3.68.98.65:84/api/transfer`. A site such as `https://faucet.example` uses `/api/transfer`. HTTP faucet requests are anonymous. Login credentials require HTTPS. Personal faucet URLs must resolve to public addresses.
 
 The browser encrypts the login for the wallet host, which stores it encrypted with the wallet’s wrapping key. On a later edit, **Keep saved login** preserves it. To remove the login, choose **No authentication** and save. Changing the faucet URL clears the previous login.
 
-In **Native Balances**, **Faucet** requests funds for the address on that network row. The host posts `{"to_address":"…"}` to the transfer endpoint and shows the returned `deploy_id`. Requests have a one-minute cooldown per account and address. Refresh after finalization to read the new balance.
+In **Native Balances**, **Faucet** requests funds for the signer’s address on the selected network. The host posts `{"to_address":"…"}` to the transfer endpoint and shows the returned `deploy_id`. Requests have a one-minute cooldown per account and address. Select the network again after finalization to read the new balance.
 
 To configure the Hive default, set `TESTNET_FAUCET_URL` on the Hive service or in the wallet checkout’s ignored `.env` file for an editable installation. If the faucet requires a login, also set `TESTNET_FAUCET_USER` and `TESTNET_FAUCET_PASS`. Service variables take precedence. Custom network profiles use their own authentication settings.
 
 ## Choose a signer and network for a swarm or mind
 
-Open **Apps → ASI:chain Wallet → Assignments** in a swarm you own. Switch swarms using **Ω → Works in**. Click **Assign** beside a visible mind to give it one of your personal signers or choose **No assignment**. If ownership of the swarm changes, the mind loses access to the previous owner’s signer. The local operator can assign host signers and edit the **Swarm default** row. Choose the signer and network in the dialog, then click **Save assignment**. **Cancel** or **Escape** discards your edits.
+Open **Apps → ASI:chain Wallet → Assignments**. Use **Change swarm** to choose a swarm and show its minds. On older Hive hosts, use **Ω → Works in** and reopen **Assignments**. In a swarm you own, click **Assign** beside a visible mind to give it one of your personal signers or choose **No assignment**. If ownership of the swarm changes, the mind loses access to the previous owner’s signer. The local operator can assign host signers and edit the **Swarm default** row. The dialog lists all signers available to your account, across signer pages. Choose the signer and network, then click **Save assignment**. **Cancel** or **Escape** discards your edits.
 
 The **Current assignments** table shows each effective signer and network, with the source under each value. A mind can override either field independently. **App fallback** keeps the calling app’s signer, and **Use wallet default** inherits the connection shown on the default network row.
 
@@ -62,6 +62,8 @@ writer.submit(signed)
 ```
 
 For an installed contract tied to a particular chain, pass its existing writer to `prepare_deploy(ctx, writer, term)`. An explicit network assignment must match that writer’s chain, shard and both endpoints. DeFi Benchmark uses this path so its installed contract stays on its original network. Install the sibling `chain-tools[deploy]` host adapter with support for per-instance network settings.
+
+For initial setup, an app can pass the local operator’s explicitly confirmed saved profile ID to `prepare_operator_deploy(ctx, writer, term, network=profile_id)`. The wallet verifies the writer against the saved profile and applies the operator’s swarm signer rules. DeFi Benchmark uses this for **Deploy benchmark** when the operator chooses a network in the dashboard.
 
 Pass `fallback=public_key` for an app-specific default, or omit it to use the deployer’s host configuration. For an owner-restricted contract, pass `owner_only=True, required=installing_public_key`. The DeFi Benchmark enforces this restriction. Assign its installing signer to minds that need to transact with it. An incompatible choice produces an error before submission.
 
@@ -91,10 +93,10 @@ Generation and import print the public key. Compare it to `f1r3fly.pub.hex` when
 
 ## Open the OmegaHive app
 
-Run this from the wallet checkout when configuring the Hive host environment. It preserves existing plugin directories and release pins.
+For a first installation, run the example below from the wallet checkout. For a live Hive, first copy `app/` to a dedicated release directory and set `wallet_app` to its absolute path. The pin covers the contents at that path. On each upgrade, use a fresh directory, replace the old wallet path in `HIVE_PLUGIN_DIRS`, and recompute the pin.
 
 ```sh
-wallet_app="$PWD/app"
+wallet_app="${wallet_app:-$PWD/app}"
 export HIVE_PLUGIN_DIRS="${HIVE_PLUGIN_DIRS:+$HIVE_PLUGIN_DIRS:}$wallet_app"
 cd ../omegahive
 HIVE_APP_PINS=$(.venv/bin/python - "$wallet_app" <<'PY'

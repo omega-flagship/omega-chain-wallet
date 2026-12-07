@@ -2,10 +2,10 @@ const {appChannel: channel, appHostOrigin: origin} = document.documentElement.da
 const el = id => document.getElementById(id);
 const NO_ASSIGNMENT = 'none';
 let sequence = 0;
-let pending;
+const pending = new Map();
 let page = 1;
 let balancePage = 1;
-let balancePages = 1;
+let balanceSnapshot;
 let revision;
 let recipient;
 let mode;
@@ -20,8 +20,10 @@ let editingMind = null; // An empty ID edits the swarm default.
 let networks = [];
 let hostNetwork;
 let editingProfile = null;
+const sfiObserver = 'http://3.68.98.65:83';
 const networkFields = ['name', 'chain', 'shard', 'observer', 'validator'];
-let pageSigners = new Map();
+let assignmentSigners = new Map();
+let assignmentLoad = 0;
 // Each host context owns its requests, editor and encryption recipient.
 let contextVersion = 0;
 
@@ -29,10 +31,10 @@ function request(op, body) {
   return new Promise((resolve, reject) => {
     const id = 'wallet-' + (++sequence);
     const timer = setTimeout(() => {
-      pending = null;
+      pending.delete(id);
       reject(new Error('The host did not reply. Refresh to check the wallet.'));
     }, 20000);
-    pending = {id, resolve, reject, timer};
+    pending.set(id, {resolve, reject, timer});
     parent.postMessage({type: 'app-request', channel, id, op, body}, origin);
   });
 }
@@ -41,8 +43,7 @@ function setBusy(value) {
   busy = value;
   for (const button of document.querySelectorAll('button, input, select')) button.disabled = value;
   el('assignment-save').disabled = value || !assignmentChanged();
-  el('balance-prev').disabled = value || balancePage <= 1;
-  el('balance-next').disabled = value || balancePage >= balancePages;
+  updateBalanceNavigation();
   el('prev').disabled = value || page <= 1;
   el('next').disabled = value || page >= Number(el('pages').dataset.total);
   el('import').disabled = value || !globalThis.crypto?.subtle;
@@ -59,16 +60,18 @@ function renderSignerTools() {
 }
 
 function showFreshness() {
-  const time = lastFailure || lastUpdate;
+  const viewingBalances = !el('panel-balances').hidden;
+  const failed = !viewingBalances && lastFailure;
+  const time = viewingBalances ? balanceSnapshot?.checkedAt : lastFailure || lastUpdate;
   const label = el('freshness');
   label.hidden = !time;
   if (!time) return;
   const seconds = Math.max(0, Math.floor((Date.now() - time) / 1000));
   const elapsed = seconds < 5 ? 'just now' : seconds < 60 ? seconds + ' s ago' :
     seconds < 3600 ? Math.floor(seconds / 60) + ' min ago' : Math.floor(seconds / 3600) + ' h ago';
-  label.textContent = (lastFailure ? 'Last update failed · ' : 'Updated ') + elapsed;
+  label.textContent = (failed ? 'Last update failed · ' : 'Updated ') + elapsed;
   label.title = new Date(time).toLocaleString();
-  label.dataset.state = lastFailure ? 'failed' : 'updated';
+  label.dataset.state = failed ? 'failed' : 'updated';
 }
 
 function closeEditor() {
@@ -127,7 +130,7 @@ function networkName(key) {
 }
 
 function signerName(key) {
-  return pageSigners.get(key) || assignments?.signer_names?.[key] || '';
+  return assignmentSigners.get(key) || assignments?.signer_names?.[key] || '';
 }
 
 function shortKey(key) {
@@ -158,7 +161,7 @@ function renderAssignmentTable() {
     if (key === NO_ASSIGNMENT) {
       wallet.textContent = 'No assignment';
     } else if (key) {
-      const known = pageSigners.has(key) || Object.hasOwn(assignments.signer_names, key);
+      const known = assignmentSigners.has(key) || Object.hasOwn(assignments.signer_names, key);
       wallet.textContent = signerName(key) || (known ? 'Unnamed signer' : 'Assigned signer');
       const publicKey = document.createElement('small');
       publicKey.textContent = shortKey(key);
@@ -210,6 +213,7 @@ function closeAssignment() {
   const dialog = el('assignment-dialog');
   if (!dialog.open) return;
   const returnTo = el('assign-row-' + editingMind) || el('tab-assignments');
+  assignmentLoad++;
   editingMind = null;
   dialog.close();
   returnTo.focus({preventScroll: true});
@@ -225,7 +229,13 @@ function updateAssignmentHint() {
     : 'With this default, only minds with their own assigned wallet can sign wallet-backed transactions.';
 }
 
-function renderAssignmentChoices() {
+function addSignerOption(select, key) {
+  const option = new Option(signerLabel(key), key);
+  option.title = key;
+  select.add(option);
+}
+
+async function renderAssignmentChoices(count = signerCount, pages = Number(el('pages').dataset.total)) {
   const select = el('assignment-signer');
   const current = assignedSigner();
   const inherit = assignments.default ? signerLabel(assignments.default) : 'app fallback';
@@ -233,13 +243,9 @@ function renderAssignmentChoices() {
   const empty = new Option(assignments.can_edit_default ? emptyLabel : 'Choose your signer', '');
   empty.disabled = !assignments.can_edit_default;
   select.replaceChildren(empty, new Option('No assignment', NO_ASSIGNMENT));
-  const keys = new Set(pageSigners.keys());
+  const keys = new Set(assignmentSigners.keys());
   if (current && Object.hasOwn(assignments.signer_names || {}, current)) keys.add(current);
-  for (const key of keys) {
-    const option = new Option(signerLabel(key), key);
-    option.title = key;
-    select.add(option);
-  }
+  for (const key of keys) addSignerOption(select, key);
   if (current && current !== NO_ASSIGNMENT && !keys.has(current)) {
     const replace = new Option('Choose a signer to replace this assignment', '');
     replace.disabled = true;
@@ -261,6 +267,33 @@ function renderAssignmentChoices() {
   updateAssignmentHint();
   el('assignment-feedback').textContent = '';
   el('assignment-save').disabled = true;
+
+  const notice = el('assignment-pages');
+  notice.textContent = '';
+  if (assignmentSigners.size >= count) return;
+
+  const loadId = ++assignmentLoad;
+  const catalog = assignmentSigners;
+  const expectedRevision = revision.split('/')[0];
+  notice.textContent = 'Loading more signers…';
+  try {
+    for (let number = 1; number <= pages; number++) {
+      if (number === page) continue;
+      const graph = await request('view', {focus: 'page-' + number, stage: 'unfold'});
+      if (loadId !== assignmentLoad || catalog !== assignmentSigners) return;
+      if (graph.revision.split('/')[0] !== expectedRevision || graph.items[0]?.assignments?.swarm !== assignments.swarm) {
+        throw new Error('The signer list changed. Close this dialog and refresh the wallet.');
+      }
+      for (const item of graph.items) {
+        if (item.kind !== 'public-key' || catalog.has(item.public_key)) continue;
+        catalog.set(item.public_key, item.name);
+        if (item.public_key !== assignedSigner()) addSignerOption(el('assignment-signer'), item.public_key);
+      }
+    }
+    notice.textContent = '';
+  } catch (error) {
+    if (loadId === assignmentLoad && catalog === assignmentSigners) notice.textContent = error.message;
+  }
 }
 
 function renderAssignments(wallet, items) {
@@ -271,17 +304,14 @@ function renderAssignments(wallet, items) {
   el('assignment-access').textContent = wallet.personal_wallet
     ? 'Open a swarm you own to assign your signer to a mind.'
     : 'Open the wallet in a swarm to view its assignments.';
+  el('assignment-swarm').textContent = assignments ? 'Swarm · ' + assignments.name : '';
   if (!assignments) return;
-  pageSigners = new Map(items.filter(i => i.kind === 'public-key').map(i => [i.public_key, i.name]));
-  el('assignment-swarm').textContent = 'Swarm · ' + assignments.name;
+  assignmentSigners = new Map(items.filter(i => i.kind === 'public-key').map(i => [i.public_key, i.name]));
   renderAssignmentTable();
   if (editingMind !== null) {
     if (editingMind && !assignments.minds.some(m => m.id === editingMind)) closeAssignment();
-    else renderAssignmentChoices();
+    else renderAssignmentChoices(wallet.count, wallet.pages);
   }
-  el('assignment-pages').hidden = wallet.pages <= 1;
-  el('assignment-pages').textContent = 'Showing signers from page ' + wallet.page + ' of ' + wallet.pages +
-    '. To choose another page, cancel and open the Signers tab.';
 }
 
 function clearNetworkMessages() {
@@ -291,13 +321,20 @@ function clearNetworkMessages() {
 
 function updateFaucetFields() {
   const custom = el('faucet-mode').value === 'custom';
+  const url = el('faucet-url').value.trim();
+  const http = /^http:/i.test(url);
+  const observer = el('network-observer').value.trim().replace(/\/(?:api\/?)?$/, '');
+  const sfi = observer === sfiObserver;
+  el('faucet-mode').options[0].textContent = sfi ? 'SFI testnet faucet · 3.68.98.65:84' : 'Network default';
   const profile = networks.find(network => network.id === editingProfile);
   const auth = el('faucet-auth');
   const keep = auth.querySelector('[value="keep"]');
   keep.hidden = !custom || !profile?.has_faucet_login || el('faucet-url').value.trim() !== profile.faucet_url;
-  if (!custom || (auth.value === 'keep' && keep.hidden)) auth.value = 'none';
+  if (!custom || http || (auth.value === 'keep' && keep.hidden)) auth.value = 'none';
   const enterLogin = custom && auth.value === 'set';
-  el('faucet-url-field').hidden = el('faucet-auth-field').hidden = !custom;
+  el('faucet-url-field').hidden = !custom;
+  el('faucet-auth-field').hidden = !custom || http;
+  el('faucet-http-hint').hidden = !custom || !http;
   el('faucet-user-field').hidden = el('faucet-pass-field').hidden = !enterLogin;
   if (!enterLogin) el('faucet-user').value = el('faucet-pass').value = '';
 }
@@ -313,12 +350,16 @@ function closeNetworkEditor() {
 }
 
 function applyPreset() {
-  const local = el('network-preset').value === 'local';
-  const rpc = 'https://rpc.testnet.asichain.io';
-  el('network-chain').value = local ? 'testnet' : 'ASItestnet';
-  el('network-shard').value = local ? 'root' : 'testnet';
-  el('network-observer').value = local ? 'http://127.0.0.1:40453' : rpc;
-  el('network-validator').value = local ? 'http://127.0.0.1:40413' : rpc + '/validator';
+  const presets = {
+    custom: {chain: '', shard: '', observer: '', validator: ''},
+    local: {chain: 'testnet', shard: 'root', observer: 'http://127.0.0.1:40453', validator: 'http://127.0.0.1:40413'},
+    public: {chain: 'ASItestnet', shard: 'testnet', observer: 'https://rpc.testnet.asichain.io', validator: 'https://rpc.testnet.asichain.io/validator'},
+    sfi: {chain: 'sfi-testnet', shard: 'root', observer: sfiObserver, validator: 'http://3.68.98.65:80'},
+  };
+  for (const [field, value] of Object.entries(presets[el('network-preset').value])) {
+    el('network-' + field).value = value;
+  }
+  updateFaucetFields();
 }
 
 function editNetwork(profile) {
@@ -350,8 +391,8 @@ function renderNetworks(profiles) {
   el('network-access').hidden = Boolean(profiles);
   el('network-controls').hidden = !profiles;
   el('network-endpoint-hint').textContent = hostNetwork
-    ? 'Use local HTTP node endpoints or the ASI public testnet RPC and validator.'
-    : 'Use a preset or a local observer and validator pair configured by the Hive operator.';
+    ? 'Enter the HTTP or HTTPS base URLs for the observer and validator.'
+    : 'Use a preset or an observer and validator pair configured by the Hive operator.';
   const list = el('networks');
   list.replaceChildren();
   for (const profile of networks) {
@@ -517,32 +558,94 @@ document.addEventListener('click', event => {
   if (menu && !menu.contains(event.target)) menu.open = false;
 });
 
-function formatBalance(amount, decimals) {
+function formatBalance(amount, decimals, symbol) {
   if (!Number.isInteger(decimals)) return amount + ' atomic units';
   const digits = amount.padStart(decimals + 1, '0');
-  if (decimals === 0) return digits + ' ASI';
+  const unit = symbol ? ' ' + symbol : '';
+  if (decimals === 0) return digits + unit;
   const fraction = digits.slice(-decimals).replace(/0+$/, '');
-  return digits.slice(0, -decimals) + (fraction ? '.' + fraction : '') + ' ASI';
+  return digits.slice(0, -decimals) + (fraction ? '.' + fraction : '') + unit;
 }
 
-function renderBalances(data, allowed) {
-  const list = el('balance-rows');
-  list.replaceChildren();
-  el('balance-pages').hidden = !data || data.pages <= 1;
-  if (!data) {
-    el('balance-status').textContent = allowed ? '' : 'Sign in to view your balances.';
-    return;
+function balanceCatalog(rev) {
+  // Signer and network revisions apply to every page in this selection.
+  const [signers, , profiles] = rev.split('/');
+  return signers + '/' + profiles;
+}
+
+function updateBalanceNavigation() {
+  const size = Number(el('balance-page-size').value);
+  const pages = Math.max(1, Math.ceil((balanceSnapshot?.total || 0) / size));
+  el('balance-pages').hidden = pages <= 1;
+  el('balance-page').textContent = 'Page ' + balancePage + ' of ' + pages;
+  el('balance-prev').disabled = busy || balancePage <= 1;
+  el('balance-next').disabled = busy || balancePage * size >= (balanceSnapshot?.rows.length || 0);
+}
+
+function resetBalances() {
+  balanceSnapshot = null;
+  balancePage = 1;
+  el('balance-network').value = '';
+  el('balance-feedback').textContent = '';
+  el('balance-status').textContent = '';
+  showFreshness();
+  renderBalancePage();
+}
+
+function renderBalanceNetworks() {
+  if (balanceSnapshot && balanceSnapshot.catalog !== balanceCatalog(revision)) resetBalances();
+  const select = el('balance-network');
+  select.replaceChildren(new Option('Choose a network', ''), ...networks.map(n => new Option(n.name, n.id)));
+  select.value = balanceSnapshot?.network || '';
+  el('balance-filter').hidden = !networks.length;
+  if (!networks.length) el('balance-status').textContent = 'Sign in to view your balances.';
+}
+
+async function selectBalanceNetwork() {
+  const network = el('balance-network').value;
+  if (network === (balanceSnapshot?.network || '')) return;
+  resetBalances();
+  if (!network) return;
+  el('balance-network').value = network;
+  const snapshot = {network, catalog: balanceCatalog(revision), rows: [], total: 0};
+  balanceSnapshot = snapshot;
+  el('balance-status').textContent = 'Reading native balances…';
+  try {
+    for (let number = 1; ; number++) {
+      const graph = await request('view', {focus: 'balances-' + number + '-' + network, stage: 'unfold'});
+      if (balanceSnapshot !== snapshot) return;
+      const data = graph.items?.find(item => item.kind === 'wallet')?.balances;
+      if (data?.network !== network || data.number !== number || balanceCatalog(graph.revision) !== snapshot.catalog) {
+        throw new Error('The wallet changed. Refresh the wallet, then choose a network.');
+      }
+      snapshot.total = data.total;
+      snapshot.rows.push(...data.rows);
+      renderBalancePage(true);
+      if (number >= data.pages) break;
+    }
+    snapshot.checkedAt = Date.now();
+    showFreshness();
+    el('balance-status').textContent = snapshot.rows.length ? '' : 'Generate or import a signer to see its native balance.';
+  } catch (error) {
+    if (balanceSnapshot !== snapshot) return;
+    resetBalances();
+    el('balance-status').textContent = error.message;
   }
-  balancePage = data.number;
-  balancePages = data.pages;
-  el('balance-page').textContent = 'Page ' + balancePage + ' of ' + balancePages;
-  el('balance-status').textContent = data.total ? '' : 'Generate or import a signer to see its native balances.';
-  for (const balance of data.rows) {
+}
+
+function renderBalancePage(append = false) {
+  const list = el('balance-rows');
+  if (!append) list.replaceChildren();
+  const size = Number(el('balance-page-size').value);
+  const start = (balancePage - 1) * size;
+  const rows = balanceSnapshot?.rows.slice(start + list.childElementCount, start + size) || [];
+  el('balance-table').hidden = !list.childElementCount && !rows.length;
+  updateBalanceNavigation();
+  for (const balance of rows) {
     const row = el('balance-row').content.firstElementChild.cloneNode(true);
     row.querySelector('.balance-name').textContent = balance.name || shortKey(balance.key);
     row.querySelector('.balance-address').textContent = balance.address;
-    row.querySelector('.balance-network').textContent = networkName(balance.network);
-    row.querySelector('.balance-value').textContent = balance.error || formatBalance(balance.amount, balance.decimals);
+    row.querySelector('.balance-value').textContent = balance.error || formatBalance(balance.amount, balance.decimals, balance.symbol);
     const action = row.querySelector('.balance-action');
     if (balance.faucet) {
       const button = document.createElement('button');
@@ -573,7 +676,7 @@ async function claimFaucet(balance) {
       params: {profile: balance.network, signer: balance.key}, base_revision: revision});
     if (version !== contextVersion) return;
     if (result?.status !== 'done') throw new Error(result?.message || 'Check the balance before requesting again.');
-    feedback.textContent = 'Faucet request submitted for ' + label + '. Refresh after finalization. Deploy ID';
+    feedback.textContent = 'Faucet request submitted for ' + label + '. Select this network again after finalization. Deploy ID';
     const id = document.createElement('code');
     id.textContent = result.detail.deploy_id;
     feedback.append(id);
@@ -587,10 +690,6 @@ async function claimFaucet(balance) {
   }
 }
 
-function currentFocus() {
-  return el('panel-balances').hidden ? 'page-' + page : 'balances-' + balancePage;
-}
-
 function render(graph) {
   const items = graph?.items || [];
   const wallet = items.find(item => item.kind === 'wallet');
@@ -602,7 +701,7 @@ function render(graph) {
   el('actions').hidden = !recipient;
   hostNetwork = wallet.host_network;
   renderNetworks(wallet.networks);
-  renderBalances(wallet.balances, Boolean(wallet.networks));
+  renderBalanceNetworks();
   renderAssignments(wallet, items);
   el('load-status').textContent = '';
   const signers = items.filter(item => item.kind === 'public-key' && /^04[0-9a-f]{128}$/.test(item.public_key));
@@ -620,7 +719,7 @@ function render(graph) {
 function clearView() {
   closeAssignment();
   assignments = null;
-  pageSigners.clear();
+  assignmentSigners.clear();
   el('assignments').hidden = true;
   el('assignment-access').hidden = true;
   el('network-access').hidden = true;
@@ -628,8 +727,9 @@ function clearView() {
   networks = [];
   hostNetwork = null;
   el('networks').replaceChildren();
-  el('balance-rows').replaceChildren();
-  el('balance-pages').hidden = true;
+  resetBalances();
+  el('balance-network').replaceChildren();
+  el('balance-filter').hidden = true;
   closeNetworkEditor();
   clearNetworkMessages();
   el('assignment-network').replaceChildren();
@@ -650,11 +750,6 @@ async function load(focus) {
   const version = contextVersion;
   closeEditor();
   closeNetworkEditor();
-  if (focus?.startsWith('balances-')) {
-    el('balance-status').textContent = 'Reading native balances…';
-    el('balance-rows').replaceChildren();
-    el('balance-pages').hidden = true;
-  }
   setBusy(true);
   try {
     const graph = await request('view', {focus, stage: 'unfold'});
@@ -825,11 +920,11 @@ window.addEventListener('message', event => {
   if (!channel || event.source !== parent || event.origin !== origin || msg?.channel !== channel) return;
   if (msg.type === 'app-context') {
     contextVersion++;
-    if (pending) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('The Hive context changed.'));
-      pending = null;
+    for (const call of pending.values()) {
+      clearTimeout(call.timer);
+      call.reject(new Error('The Hive context changed.'));
     }
+    pending.clear();
     clearView();
     lastUpdate = lastFailure = 0;
     showFreshness();
@@ -837,14 +932,18 @@ window.addEventListener('message', event => {
     el('load-error').hidden = true;
     el('notice').textContent = '';
     el('load-status').textContent = 'Loading wallet…';
-    page = balancePage = balancePages = 1;
-    el('balance-feedback').textContent = '';
-    load(currentFocus());
+    const canChooseSwarm = msg.can_choose_swarm === true;
+    el('change-swarm').hidden = !canChooseSwarm;
+    el('swarm-menu-hint').hidden = canChooseSwarm;
+    if (msg.initial_tab === 'assignments') selectTab(el('tab-assignments'));
+    page = 1;
+    load('page-' + page);
     return;
   }
-  if (msg.type !== 'app-reply' || !pending || msg.id !== pending.id) return;
-  const call = pending;
-  pending = null;
+  if (msg.type !== 'app-reply') return;
+  const call = pending.get(msg.id);
+  if (!call) return;
+  pending.delete(msg.id);
   clearTimeout(call.timer);
   if (msg.ok) call.resolve(msg.result);
   else call.reject(new Error('The host could not complete the request. Refresh to check the wallet.'));
@@ -865,8 +964,11 @@ function selectTab(tab) {
     'tab-signers': 'Signing keys', 'tab-networks': 'ASI:chain networks', 'tab-balances': 'Native Balances', 'tab-assignments': 'Wallet assignments',
   }[tab.id];
   el('algorithm').hidden = tab.id !== 'tab-signers';
+  const refreshLabel = tab.id === 'tab-balances' ? 'Refresh network list' : 'Refresh wallet';
+  el('refresh').title = refreshLabel;
+  el('refresh').setAttribute('aria-label', refreshLabel);
+  showFreshness();
   tab.focus();
-  if (tab.id === 'tab-balances' && recipient) load('balances-' + balancePage);
 }
 for (const [index, tab] of tabs.entries()) {
   tab.onclick = () => selectTab(tab);
@@ -876,6 +978,9 @@ for (const [index, tab] of tabs.entries()) {
     if (next !== undefined) { event.preventDefault(); selectTab(tabs[next]); }
   };
 }
+el('change-swarm').onclick = () => {
+  parent.postMessage({type: 'choose-swarm', channel, tab: 'assignments'}, origin);
+};
 el('add-network').onclick = () => editNetwork();
 el('cancel-network').onclick = () => {
   const opener = el('edit-network-' + editingProfile) || el('add-network');
@@ -891,6 +996,7 @@ el('restore-network').onclick = () => {
   clearNetworkMessages();
 };
 el('network-preset').onchange = applyPreset;
+el('network-observer').oninput = updateFaucetFields;
 el('faucet-mode').onchange = el('faucet-auth').onchange = el('faucet-url').oninput = updateFaucetFields;
 el('save-network').onclick = () => {
   for (const field of networkFields) {
@@ -913,10 +1019,15 @@ el('network-editor').onkeydown = event => {
   if (event.key === 'Escape') el('cancel-network').click();
   if (event.key === 'Enter' && event.target.matches('input')) el('save-network').click();
 };
-el('refresh').onclick = () => { clearNetworkMessages(); clearAssignmentMessages(); el('notice').textContent = ''; load(currentFocus()); };
-el('retry').onclick = () => load(currentFocus());
-el('balance-prev').onclick = () => load('balances-' + (balancePage - 1));
-el('balance-next').onclick = () => load('balances-' + (balancePage + 1));
+el('refresh').onclick = () => { clearNetworkMessages(); clearAssignmentMessages(); el('notice').textContent = ''; load('page-' + page); };
+el('retry').onclick = () => load('page-' + page);
+el('balance-network').onchange = selectBalanceNetwork;
+el('balance-page-size').onchange = () => {
+  balancePage = 1;
+  renderBalancePage();
+};
+el('balance-prev').onclick = () => { balancePage--; renderBalancePage(); };
+el('balance-next').onclick = () => { balancePage++; renderBalancePage(); };
 window.setInterval(showFreshness, 5000);
 el('prev').onclick = () => load('page-' + (page - 1));
 el('next').onclick = () => load('page-' + (page + 1));

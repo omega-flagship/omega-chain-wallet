@@ -341,10 +341,10 @@ class PersonalWalletTests(unittest.TestCase):
         with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
             self.host.selection_for_context(ctx)
         with patch("omega_chain_wallet.balances._read_observer") as read:
-            batch = program.view(self.alice, "balances-1", "unfold")["items"][0]["balances"]
+            batch = program.view(self.alice, "balances-1-" + key, "unfold")["items"][0]["balances"]
         row = next(r for r in batch["rows"] if r["network"] == key)
         self.assertIn("configured by the Hive operator", row["error"])
-        self.assertNotIn(extra["observer"], [call.args[1] for call in read.call_args_list])
+        read.assert_not_called()
         self.assertEqual(act(self.alice, "save-network", profile=key, **(local | {"name": "Repaired"}))["status"], "done")
         self.assertEqual(self.host.selection_for_context(ctx)[1].observer, local["observer"])
 

@@ -18,7 +18,7 @@ from coincurve import PrivateKey, PublicKey
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .faucets import basic_login, faucet_endpoint
+from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https
 from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
 from .validation import WalletChanged, WalletError, WalletPartlyChanged, _name
 
@@ -258,7 +258,11 @@ def _saved_default_network(vault, *, connection_only=False):
     try:
         fields = json.loads(raw)
         if isinstance(fields, dict) and fields.keys() <= {"name", "faucet_url", "faucet_auth"}:
-            profile = NetworkProfile.from_record(NetworkProfile.host().fields() | fields)
+            host = NetworkProfile.host()
+            if fields.get("faucet_url") == SFI_FAUCET and not host.is_sfi and not fields.get("faucet_auth"):
+                # The host can switch networks while this site remains specific to SFI.
+                fields["faucet_url"] = None
+            profile = NetworkProfile.from_record(host.fields() | fields)
             return None if connection_only else profile
         return NetworkProfile.from_record(fields)
     except (TypeError, ValueError):
@@ -546,13 +550,17 @@ class Wallet:
             previous = profiles.get(key)
             url = previous.faucet_url if previous else None
             if faucet_url is not _KEEP:
-                url = faucet_url if faucet_url in (None, "") else faucet_endpoint(faucet_url)
+                url = faucet_url
+            if url not in (None, ""):
+                url = faucet_endpoint(url, allow_http=profile.chain.casefold().startswith("sfi"))
             sealed = previous.faucet_auth if previous and url == previous.faucet_url else ""
             if faucet_login is None:
                 sealed = ""
             elif faucet_login is not _KEEP:
                 if not url:
                     raise WalletError("Set a custom faucet URL before adding a login.")
+                if not faucet_uses_https(url):
+                    raise WalletError("Faucet login requires an HTTPS URL.")
                 credentials = basic_login(*faucet_login)
                 nonce = secrets.token_bytes(12)
                 ciphertext = AESGCM(self._master(vault)).encrypt(
