@@ -164,15 +164,18 @@ class BalanceTests(unittest.TestCase):
         with patch.dict(os.environ, env):
             self.assertEqual(self.wallet.networks()["host"].faucet_url, SFI_FAUCET)
 
-    def test_sfi_http_is_anonymous_and_scoped_to_its_network_and_endpoint(self):
+    def test_sfi_http_faucets_allow_custom_hosts_but_require_https_for_login(self):
         fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
         site = "http://3.68.98.65:84"
         for path in ("", "/", "/api", "/api/", "/api/transfer", "/api/transfer/"):
-            self.assertEqual(faucet_endpoint(site + path, allow_sfi=True), SFI_FAUCET)
-        for url in (site + "/other", site + "/?token=x", site + "/#test", "http://3.68.98.65:85/",
-                    "http://example.org:84/", "http://user:pw@3.68.98.65:84/"):
+            self.assertEqual(faucet_endpoint(site + path, allow_http=True), SFI_FAUCET)
+        self.assertEqual(faucet_endpoint("http://3.68.98.65:85/", allow_http=True),
+                         "http://3.68.98.65:85/api/transfer")
+        self.assertEqual(faucet_endpoint("http://example.org:84/", allow_http=True),
+                         "http://example.org:84/api/transfer")
+        for url in (site + "/?token=x", site + "/#test", "http://user:pw@3.68.98.65:84/"):
             with self.subTest(url=url), self.assertRaises(WalletError):
-                faucet_endpoint(url, allow_sfi=True)
+                faucet_endpoint(url, allow_http=True)
         self.assertEqual(self.save_faucet(site)["status"], "refused")
         self.assertEqual(self.save_faucet(site, key="", change=fields, login=["qa", "test"])["status"], "refused")
         key = self.save_faucet(site, key="", change=fields)["detail"]["profile"]
@@ -182,6 +185,11 @@ class BalanceTests(unittest.TestCase):
             self.wallet.save_network(key, self.wallet.networks()["host"].fields(),
                                      revision=network_revision(self.wallet.networks()))
         self.assertFalse(any(req.method == "POST" for req in self.calls))
+        alternate = fields | {"name": "SFI alternate"}
+        custom = self.save_faucet("http://sfi-faucet.invalid:8080/", key="", change=alternate)
+        self.assertEqual(custom["status"], "done")
+        self.assertEqual(self.wallet.networks()[custom["detail"]["profile"]].faucet_url,
+                         "http://sfi-faucet.invalid:8080/api/transfer")
 
     def test_network_specific_faucet_and_login_removal(self):
         key = self.save_faucet("https://shard-faucet.invalid/api/transfer", login=["qa", "test"], key="",

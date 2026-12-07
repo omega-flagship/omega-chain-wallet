@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
-from omega_chain_wallet.faucets import basic_login, faucet_endpoint
+from omega_chain_wallet.faucets import basic_login, faucet_endpoint, faucet_uses_https
 from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile, resolve_network
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
 
@@ -185,7 +185,7 @@ def _faucet_options(fields, revision, profile_id):
         if url == "inherit":
             options["faucet_url"] = None
         else:
-            options["faucet_url"] = faucet_endpoint(url, allow_sfi=True) if url != "" else ""
+            options["faucet_url"] = faucet_endpoint(url, allow_http=True) if url != "" else ""
     if "faucet_envelope" not in fields:
         return options
     envelope = fields.pop("faucet_envelope")
@@ -194,6 +194,8 @@ def _faucet_options(fields, revision, profile_id):
         return options
     if not options.get("faucet_url") or not isinstance(envelope, str) or len(envelope) > 4096:
         raise WalletError("Use the network editor to set a faucet login.")
+    if not faucet_uses_https(options["faucet_url"]):
+        raise WalletError("Faucet login requires an HTTPS URL.")
     try:
         wrapped, payload = (base64.b64decode(part, validate=True) for part in envelope.split("."))
         aes_key = _import_recipient().decrypt(wrapped, _FAUCET_OAEP)

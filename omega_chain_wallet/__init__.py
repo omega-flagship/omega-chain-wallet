@@ -18,7 +18,7 @@ from coincurve import PrivateKey, PublicKey
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .faucets import SFI_FAUCET, basic_login, faucet_endpoint
+from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https
 from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
 from .validation import WalletChanged, WalletError, _name
 
@@ -552,15 +552,15 @@ class Wallet:
             if faucet_url is not _KEEP:
                 url = faucet_url
             if url not in (None, ""):
-                url = faucet_endpoint(url, allow_sfi=profile.is_sfi)
+                url = faucet_endpoint(url, allow_http=profile.chain.casefold().startswith("sfi"))
             sealed = previous.faucet_auth if previous and url == previous.faucet_url else ""
             if faucet_login is None:
                 sealed = ""
             elif faucet_login is not _KEEP:
                 if not url:
                     raise WalletError("Set a custom faucet URL before adding a login.")
-                if url == SFI_FAUCET:
-                    raise WalletError("The SFI HTTP faucet uses no authentication. Choose No authentication.")
+                if not faucet_uses_https(url):
+                    raise WalletError("Faucet login requires an HTTPS URL.")
                 credentials = basic_login(*faucet_login)
                 nonce = secrets.token_bytes(12)
                 ciphertext = AESGCM(self._master(vault)).encrypt(

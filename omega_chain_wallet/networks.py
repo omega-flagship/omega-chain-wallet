@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from .faucets import SFI_FAUCET, faucet_endpoint
+from .faucets import SFI_FAUCET, faucet_endpoint, faucet_uses_https
 from .validation import WalletError, _name
 
 HOST = "host"
@@ -136,8 +136,8 @@ class NetworkProfile:
         sealed = fields.pop("faucet_auth", "")
         profile = cls.parse(fields)
         if url not in (None, ""):
-            url = faucet_endpoint(url, allow_sfi=profile.is_sfi)
-        if not isinstance(sealed, str) or (sealed and (not url or url == SFI_FAUCET)):
+            url = faucet_endpoint(url, allow_http=profile.chain.casefold().startswith("sfi"))
+        if not isinstance(sealed, str) or (sealed and (not url or not faucet_uses_https(url))):
             raise WalletError("Invalid stored faucet settings.")
         return replace(profile, faucet_url=url, faucet_auth=sealed)
 

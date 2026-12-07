@@ -30,7 +30,7 @@ In **Networks → Add network** or **Edit**, choose a faucet setting for the pro
 
 - **Network default** uses the Hive-configured faucet on ASI public testnet and the public faucet at `http://3.68.98.65:84/` on SFI testnet. This applies to existing profiles that inherit their faucet.
 - **No faucet** disables funding requests for this profile. Native balances are still available.
-- **Custom faucet** accepts an HTTPS site, API base, or full transfer URL. On SFI testnet, you can also paste `http://3.68.98.65:84/`, `http://3.68.98.65:84/api`, or `http://3.68.98.65:84/api/transfer`. All three use the same anonymous HTTP transfer endpoint. A site such as `https://faucet.example` uses `/api/transfer`. Choose **No authentication** for a public faucet or **Set username and password** for HTTP Basic authentication. Personal faucet URLs must resolve to public addresses.
+- **Custom faucet** accepts an HTTPS site, API base, or full transfer URL. SFI network profiles can also use HTTP faucet URLs, such as `http://3.68.98.65:84/`, `http://3.68.98.65:84/api`, or `http://3.68.98.65:84/api/transfer`. A site such as `https://faucet.example` uses `/api/transfer`. HTTP faucet requests are anonymous. Login credentials require HTTPS. Personal faucet URLs must resolve to public addresses.
 
 The browser encrypts the login for the wallet host, which stores it encrypted with the wallet’s wrapping key. On a later edit, **Keep saved login** preserves it. To remove the login, choose **No authentication** and save. Changing the faucet URL clears the previous login.
 

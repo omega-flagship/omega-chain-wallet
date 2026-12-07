@@ -11,7 +11,7 @@ from Crypto.Hash import keccak
 from dotenv import dotenv_values
 import httpx
 
-from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, public_destination
+from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https, public_destination
 from .networks import PUBLIC_RPC, resolve_network
 from .validation import WalletError
 
@@ -151,9 +151,9 @@ def request_faucet(profile, key, *, principal=None, login=None, personal_url=Fal
             return _transfer(profile, key, principal, base + "/transfer", (user, password) if user else None, False)
     if not url:
         raise WalletError("Configure a faucet for this network in Networks.")
-    endpoint = faucet_endpoint(url, allow_sfi=profile.is_sfi)
-    if endpoint == SFI_FAUCET and login is not None:
-        raise WalletError("The SFI HTTP faucet uses no authentication.")
+    endpoint = faucet_endpoint(url, allow_http=profile.chain.casefold().startswith("sfi"))
+    if login is not None and not faucet_uses_https(endpoint):
+        raise WalletError("Faucet login requires an HTTPS URL.")
     return _transfer(profile, key, principal, endpoint, login, personal_url)
 
 

@@ -15,19 +15,20 @@ _SFI_URLS = {_SFI_SITE, _SFI_SITE + "/api", SFI_FAUCET}
 _NAT64 = ip_network("64:ff9b::/96")
 
 
-def faucet_endpoint(value, *, allow_sfi=False):
+def faucet_endpoint(value, *, allow_http=False):
     """Normalize a faucet site, API base, or transfer URL."""
     if isinstance(value, str) and value.removesuffix("/") in _SFI_URLS:
-        if allow_sfi:
+        if allow_http:
             return SFI_FAUCET
         raise WalletError("Select the SFI testnet network to use its HTTP faucet.")
-    message = "Enter an HTTPS faucet URL without embedded credentials, a query, or a fragment."
+    message = "Enter an HTTPS faucet URL, or an HTTP URL for an SFI network, without embedded credentials, a query, or a fragment."
     if (not isinstance(value, str) or not value.isascii() or len(value) > 1024
             or any(ord(c) <= 32 or ord(c) == 127 for c in value) or any(c in value for c in "\\?#")):
         raise WalletError(message)
     try:
         parts = urlsplit(value)
-        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+        if (parts.scheme not in ("https", "http") or (parts.scheme == "http" and not allow_http)
+                or not parts.hostname or parts.username is not None
                 or "%" in parts.netloc or parts.port == 0):
             raise ValueError
         url = httpx.URL(value)
@@ -42,6 +43,10 @@ def faucet_endpoint(value, *, allow_sfi=False):
     if len(result) > 1024:
         raise WalletError(message)
     return result
+
+
+def faucet_uses_https(endpoint):
+    return httpx.URL(endpoint).scheme == "https"
 
 
 def basic_login(user, password):
