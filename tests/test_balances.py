@@ -14,8 +14,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from omega_chain_wallet import Wallet, WalletError, network_revision
 from omega_chain_wallet import balances
-from omega_chain_wallet.faucets import public_destination
-from omega_chain_wallet.networks import PUBLIC_RPC
+from omega_chain_wallet.faucets import SFI_FAUCET, faucet_endpoint, public_destination
+from omega_chain_wallet.networks import PUBLIC_RPC, SFI_OBSERVER, SFI_VALIDATOR
 
 ENV = {"TESTNET_FAUCET_URL": "https://faucet.invalid/", "TESTNET_FAUCET_USER": "unit-user",
        "TESTNET_FAUCET_PASS": "unit-pass", "CHAIN_NETWORK_ID": "ASItestnet", "CHAIN_SHARD_ID": "testnet",
@@ -52,6 +52,9 @@ class BalanceTests(unittest.TestCase):
         self.calls.append(req)
         if req.url.host == "127.0.0.1":
             return httpx.Response(503)
+        if str(req.url) == SFI_OBSERVER + "/api/status":
+            return httpx.Response(200, json={"networkId": "sfi-testnet", "shardId": "root", "isReady": True,
+                                               "nativeTokenSymbol": "SFI", "nativeTokenDecimals": 18})
         if req.url.path == "/api/status":
             return httpx.Response(200, json={"networkId": "ASItestnet", "shardId": self.shard,
                                              "isReady": True, "nativeTokenDecimals": self.decimals})
@@ -62,8 +65,8 @@ class BalanceTests(unittest.TestCase):
                                   headers={"Location": "https://redirect.invalid/"})
         self.fail(req.url.path)
 
-    def view(self, number=1):
-        return program.view(self.ctx, "balances-" + str(number), "unfold")
+    def view(self, number=1, profile="host"):
+        return program.view(self.ctx, f"balances-{number}-{profile}", "unfold")
 
     def claim(self, revision, **changes):
         return program.act(self.ctx, "request-faucet", [], {"base_revision": revision,
@@ -126,6 +129,60 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(self.claim(self.view()["revision"])["status"], "done")
         self.assertIn("Authorization", self.calls[-1].headers)
 
+    def test_sfi_default_explicit_and_disabled_faucets(self):
+        fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
+        profile = self.save_faucet("inherit", key="", change=fields)["detail"]["profile"]
+        for setting in ("inherit", "http://3.68.98.65:84/"):
+            with self.subTest(setting=setting):
+                self.assertEqual(self.save_faucet(setting, key=profile, change=fields)["status"], "done")
+                saved = self.wallet.networks()[profile]
+                self.assertEqual(saved.faucet_url, None if setting == "inherit" else SFI_FAUCET)
+                view = self.view(profile=profile)
+                row = next(r for r in view["items"][0]["balances"]["rows"] if r["network"] == profile)
+                self.assertTrue(row["faucet"])
+                self.assertEqual(row["symbol"], "SFI")
+                self.assertEqual(self.claim(view["revision"], profile=profile)["detail"], self.transfer_json)
+                req = self.calls[-1]
+                self.assertEqual((req.method, str(req.url)), ("POST", "http://3.68.98.65:84/api/transfer"))
+                self.assertEqual(json.loads(req.read()), {"to_address": row["address"]})
+                self.assertNotIn("Authorization", req.headers)
+                balances._claims.clear()
+        self.assertEqual(self.save_faucet("", key=profile, change=fields)["status"], "done")
+        view = self.view(profile=profile)
+        row = next(r for r in view["items"][0]["balances"]["rows"] if r["network"] == profile)
+        self.assertFalse(row["faucet"])
+        self.assertEqual(self.claim(view["revision"], profile=profile)["status"], "refused")
+
+    def test_sfi_faucet_override_follows_host_network_changes(self):
+        env = dict(CHAIN_NETWORK_ID="sfi-testnet", CHAIN_SHARD_ID="root",
+                   CHAIN_OBSERVER_URL=SFI_OBSERVER, CHAIN_DEPLOY_URL=SFI_VALIDATOR)
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.save_faucet(SFI_FAUCET)["status"], "done")
+        self.assertIsNone(self.wallet.networks()["host"].faucet_url)
+        self.assertEqual(self.claim(self.view()["revision"])["status"], "done")
+        self.assertEqual(self.calls[-1].url.host, "faucet.invalid")
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.wallet.networks()["host"].faucet_url, SFI_FAUCET)
+
+    def test_sfi_http_is_anonymous_and_scoped_to_its_network_and_endpoint(self):
+        fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
+        site = "http://3.68.98.65:84"
+        for path in ("", "/", "/api", "/api/", "/api/transfer", "/api/transfer/"):
+            self.assertEqual(faucet_endpoint(site + path, allow_sfi=True), SFI_FAUCET)
+        for url in (site + "/other", site + "/?token=x", site + "/#test", "http://3.68.98.65:85/",
+                    "http://example.org:84/", "http://user:pw@3.68.98.65:84/"):
+            with self.subTest(url=url), self.assertRaises(WalletError):
+                faucet_endpoint(url, allow_sfi=True)
+        self.assertEqual(self.save_faucet(site)["status"], "refused")
+        self.assertEqual(self.save_faucet(site, key="", change=fields, login=["qa", "test"])["status"], "refused")
+        key = self.save_faucet(site, key="", change=fields)["detail"]["profile"]
+        with self.assertRaises(WalletError):
+            balances.request_faucet(self.wallet.networks()[key], self.key, login=("qa", "test"))
+        with self.assertRaises(WalletError):
+            self.wallet.save_network(key, self.wallet.networks()["host"].fields(),
+                                     revision=network_revision(self.wallet.networks()))
+        self.assertFalse(any(req.method == "POST" for req in self.calls))
+
     def test_network_specific_faucet_and_login_removal(self):
         key = self.save_faucet("https://shard-faucet.invalid/api/transfer", login=["qa", "test"], key="",
                                change={"name": "Second network"})["detail"]["profile"]
@@ -178,12 +235,14 @@ class BalanceTests(unittest.TestCase):
             self.assertEqual(balances._faucet_settings(), ("https://changed.invalid/api", None, None))
 
     def test_exact_balance_address_and_isolated_network_failure(self):
-        self.wallet.save_network(None, {"name": "Local", "chain": "local", "shard": "root",
+        local = self.wallet.save_network(None, {"name": "Local", "chain": "local", "shard": "root",
                                  "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"},
                                  revision=network_revision(self.wallet.networks()))
-        rows = self.view()["items"][0]["balances"]["rows"]
-        self.assertEqual(len(rows), 2)
-        good, bad = rows
+        good, = self.view()["items"][0]["balances"]["rows"]
+        self.assertEqual({req.url.host for req in self.calls}, {"rpc.testnet.asichain.io"})
+        self.calls.clear()
+        bad, = self.view(profile=local)["items"][0]["balances"]["rows"]
+        self.assertEqual({req.url.host for req in self.calls}, {"127.0.0.1"})
         self.assertEqual(good["address"], "1111PXDQTDEd4XNuX4YWoB6XeL7ssWvhePGD2XmkENkG5sHfAMW9Q")
         self.assertEqual((good["amount"], good["decimals"], good["faucet"]), (self.amount, 18, True))
         self.assertTrue(bad["error"])
@@ -213,6 +272,8 @@ class BalanceTests(unittest.TestCase):
     def test_only_balance_view_contacts_the_network(self):
         regular = program.view(self.ctx, "page-1", "unfold")
         self.assertNotIn("balances", regular["items"][0])
+        for focus in ("balances-1", "balances-1-", "balances-1-personal-" + "0" * 24, "balances-1-https://example.org"):
+            self.assertNotIn("balances", program.view(self.ctx, focus, "unfold")["items"][0])
         self.assertFalse(self.calls)
         balances = self.view()
         self.assertEqual(regular["items"][1]["address"], balances["items"][0]["balances"]["rows"][0]["address"])
@@ -225,10 +286,13 @@ class BalanceTests(unittest.TestCase):
         self.wallet.save_network(None, fields, revision=network_revision(self.wallet.networks()))
         for i in range(2, 35):
             self.wallet.import_secret(i.to_bytes(32, "big"))
-        batches = [self.view(n)["items"][0]["balances"] for n in range(1, 10)]
-        self.assertEqual(len({(r["key"], r["network"]) for b in batches for r in b["rows"]}), 68)
+        batches = [self.view(n)["items"][0]["balances"] for n in range(1, 6)]
+        self.assertEqual([b["number"] for b in batches], [1, 2, 3, 4, 5])
+        self.assertTrue(all(b["pages"] == 5 and b["total"] == 34 for b in batches))
+        self.assertEqual({r["key"] for b in batches for r in b["rows"]}, set(self.wallet.public_keys()))
+        self.assertEqual({r["network"] for b in batches for r in b["rows"]}, {"host"})
         self.assertEqual(self.view(999)["items"][0]["balances"], batches[-1])
-        self.assertEqual(len(batches[-1]["rows"]), 4)
+        self.assertEqual(len(batches[-1]["rows"]), 2)
 
     def test_claim_authority_revision_and_target(self):
         revision = self.view()["revision"]
@@ -280,6 +344,33 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(self.claim(b["revision"], signer=keys[0])["status"], "refused")
         self.assertEqual(self.claim(b["revision"], signer=other)["status"], "done")
         self.assertEqual(len([r for r in self.calls if r.method == "POST"]), 2)
+
+    def test_faucet_reports_observer_and_eligibility_failures_separately(self):
+        fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
+        profile = self.save_faucet("inherit", key="", change=fields)["detail"]["profile"]
+        revision = self.view(profile=profile)["revision"]
+        self.transfer_status = 400
+        diagnostic = "error sending request for url (http://private-node/with-secret)"
+        threshold = "Address balance must be strictly below the pre-claim eligibility threshold."
+        for error, details, expected in (
+                ("FAUCET: Balance retrieval failed", diagnostic, "could not read"),
+                ("Validation Error", "FAUCET: Unable to parse existing balance for address", "could not read"),
+                ("Validation Error", "Address balance exceeds faucet eligibility threshold", "balance limit"),
+                (threshold, threshold, "balance limit"),
+                ("FAUCET: Transfer failed", diagnostic, "transfer failure"),
+                ("FAUCET: Transfer failed", "Insufficient funds in faucet wallet", "refill"),
+                ("Validation Error", "Address must start with 1111", "address format"),
+                (["unexpected"], {"details": diagnostic}, "HTTP 400")):
+            with self.subTest(error=error, details=details):
+                balances._claims.clear()
+                self.calls.clear()
+                self.transfer_json = {"error": error, "details": details, "deploy_id": "aa" * 64}
+                result = self.claim(revision, profile=profile)
+                self.assertEqual(result["status"], "refused")
+                self.assertIn(expected, result["message"])
+                self.assertNotIn("private-node", result["message"])
+                self.assertIn("recently", self.claim(revision, profile=profile)["message"])
+                self.assertEqual(sum(r.method == "POST" for r in self.calls), 1)
 
     def test_faucet_declines_redirects_and_mismatched_network(self):
         revision = self.view()["revision"]

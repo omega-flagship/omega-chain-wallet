@@ -57,7 +57,7 @@ main { width: min(100%, calc(880px + 2 * var(--gutter))); padding: 24px var(--gu
 .actions { margin: 0 0 20px; }
 .list-heading { border-bottom: 1px solid var(--line); padding-bottom: 12px; margin: 20px 0 16px; }
 #networks { display: grid; gap: 8px; }
-#signer-table, #networks li, .card, #editor, .state-card, #assignment-table, #assignment-dialog {
+#balance-table, #signer-table, #networks li, .card, #editor, .state-card, #assignment-table, #assignment-dialog {
   border: 1px solid var(--faint-line); border-radius: 20px; background: var(--panel);
 }
 .row-head strong { min-width: 0; overflow-wrap: anywhere; }
@@ -96,18 +96,20 @@ input, label select { display: block; width: 100%; margin-top: 6px; min-width: 0
 #network-edit-hint, #assignment-scope { color: var(--secondary); margin-top: 4px; }
 #networks dl { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 4px 16px; margin-top: 12px; }
 #networks dd { font: 12px/1.55 var(--mono); color: var(--secondary); overflow-wrap: anywhere; }
-#assignment-swarm { margin: 0 0 12px; max-width: 100%; }
-#signer-table, #assignment-table { border-spacing: 0; width: 100%; text-align: start; font-size: 13px; }
-#signer-table { table-layout: fixed; }
-#signer-table th, #signer-table td { padding: 10px 14px; text-align: start; overflow-wrap: anywhere; }
+#assignment-context { margin-bottom: 12px; }
+#assignment-swarm { margin: 0; max-width: 100%; }
+#swarm-menu-hint { color: var(--secondary); margin-bottom: 12px; }
+#balance-table, #signer-table, #assignment-table { border-spacing: 0; width: 100%; text-align: start; font-size: 13px; }
+#balance-table, #signer-table { table-layout: fixed; }
+#balance-table :is(th, td), #signer-table th, #signer-table td { padding: 10px 14px; text-align: start; overflow-wrap: anywhere; }
 #signer-table thead th:first-child { width: 23%; }
 #signer-table thead th:last-child { width: 76px; text-align: end; }
 #signer-table tbody th { font-size: 15px; font-weight: 600; }
 #assignment-table caption { color: var(--ink); padding: 6px 0 12px; text-align: start; }
 #assignment-table th, #assignment-table td { padding: 12px; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
-#signer-table thead th, #assignment-table thead th { color: var(--muted); font-size: 12px; font-weight: 500; }
+#balance-table thead th, #signer-table thead th, #assignment-table thead th { color: var(--muted); font-size: 12px; font-weight: 500; }
 #assignment-table tbody th { font-weight: 600; }
-#signer-table tbody tr > *, #assignment-table tbody tr > * { border-top: 1px solid var(--line); }
+#balance-table tbody tr > *, #signer-table tbody tr > *, #assignment-table tbody tr > * { border-top: 1px solid var(--line); }
 #assignment-table button { white-space: nowrap; }
 #assignment-table tr > :last-child { width: 94px; text-align: end; }
 #assignment-table small { display: block; margin-top: 2px; }
@@ -120,7 +122,7 @@ input, label select { display: block; width: 100%; margin-top: 6px; min-width: 0
 #load-error .state-icon { color: var(--warn); }
 .state-card p { color: var(--secondary); margin: 8px auto 12px; max-width: 42em; }
 .state-card .actions { justify-content: center; margin: 0; }
-.state-card:empty, p:empty, #signer-tools:empty { display: none; }
+.state-card:empty, p:empty, #assignment-pages:empty, #signer-tools:empty { display: none; }
 main[data-unavailable] [role="tabpanel"] { display: none; }
 #load-status, #assignment-access, #network-access { color: var(--secondary); margin: 12px 0; }
 #feedback, #network-feedback, #assignment-feedback { color: var(--error); margin: 10px 0; }
@@ -133,7 +135,7 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
   [role="tab"] { padding: 0 9px; }
   main { padding-top: 18px; }
   .network-fields { grid-template-columns: 1fr; }
-  #signer-table th, #signer-table td { padding: 8px; }
+  #balance-table :is(th, td), #signer-table th, #signer-table td { padding: 8px; }
   #signer-table thead th:first-child { width: max(94px, 26%); }
   #signer-table thead th:last-child { width: 60px; }
   #assignment-table { table-layout: fixed; font-size: 12px; }
@@ -142,26 +144,27 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
   #assignment-table button { padding: 0 8px; font-size: 12px; }
 }
 
-#balance-rows { display: grid; gap: 8px; }
-.balance-card { display: grid; grid-template-columns: minmax(400px, 2.5fr) minmax(0, 1fr) minmax(0, 1fr) 108px; align-items: center; gap: 12px; padding: 16px 20px; border: 1px solid var(--faint-line); border-radius: 20px; background: var(--panel); overflow-wrap: anywhere; }
-.balance-owner { min-width: 0; }
-.balance-address { margin-top: 4px; }
-.balance-card .field-label { margin: 0 0 3px; }
+#balance-filter { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 16px; font-size: 13px; font-weight: 550; }
+#balance-filter label:first-child { flex: 1 1 12rem; min-width: 0; max-width: 24rem; }
+#balance-table thead th:first-child { width: 58%; }
+#balance-table thead th:last-child { width: 17%; }
+#balance-table tr > :last-child { text-align: end; }
+.balance-address { margin-top: 4px; font-weight: 400; }
 .balance-value { font-variant-numeric: tabular-nums; }
 #balance-pages { margin: 0 0 12px; }
-.balance-action { text-align: end; }
 .balance-action button { min-height: 36px; }
 #balance-status, .balance-action small { color: var(--muted); }
 #balance-status, #balance-feedback { margin: 0 0 12px; overflow-wrap: anywhere; }
 #balance-feedback[data-error] { color: var(--error); }
 #balance-feedback code { display: block; }
-@media (max-width: 800px) {
-  .balance-card { grid-template-columns: repeat(2, minmax(0,1fr)); padding: 14px; }
-  .balance-owner { grid-column: 1 / -1; }
-  .balance-action { grid-column: 1 / -1; text-align: start; }
-}
-
-@media (max-width: 440px) {
+@media (max-width: 600px) {
+  #balance-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #balance-table tbody { display: block; }
+  #balance-table tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: 10px 12px; gap: 6px; }
+  #balance-table tbody tr + tr { border-top: 1px solid var(--line); }
+  #balance-table tbody tr > * { width: auto; padding: 0; border: 0; }
+  #balance-table th[scope="row"] { grid-column: 1 / -1; min-width: 0; }
+  .balance-action button { padding: 0 8px; }
   .balance-address { font-size: clamp(11px, 2.64vw, 12px); }
 }
 

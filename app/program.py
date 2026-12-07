@@ -46,7 +46,7 @@ def describe():
                 {"id": "save-network", "label": "Save network", "applies_to": [],
                  "params": {"profile": "Saved network to edit, or empty to add", "name": "Network name",
                             "chain": "Chain ID", "shard": "Shard ID", "observer": "Observer URL", "validator": "Validator URL",
-                            "faucet_url": "HTTPS faucet URL, empty to disable, or inherit",
+                            "faucet_url": "Faucet URL, empty to disable, or inherit the network default",
                             "faucet_envelope": "Encrypted faucet login, or empty for anonymous requests"}},
                 {"id": "remove-network", "label": "Remove network", "applies_to": [],
                  "params": {"profile": "Unused saved network"}},
@@ -96,7 +96,7 @@ def _off_loop(fn):
 @_off_loop
 def view(ctx, focus, stage):
     match = re.fullmatch(r"page-([1-9][0-9]{0,8})", focus or "")
-    balances = re.fullmatch(r"balances-([1-9][0-9]{0,8})", focus or "")
+    balances = re.fullmatch(r"balances-([1-9][0-9]{0,8})-(host|(?:net|personal)-[0-9a-f]{24})", focus or "")
     viewer = getattr(ctx, "viewer", None)
     swarm = getattr(ctx, "swarm_id", None)
     operator = _operator(viewer, "operator")
@@ -122,11 +122,10 @@ def view(ctx, focus, stage):
                 named_keys.add(settings.default)
             named_keys.discard(NO_ASSIGNMENT)
         number = int(match[1]) if match else 1
-        if balances and profiles:
-            # Eight-row batches always fit inside one 32-signer catalog page.
-            number = (int(balances[1]) - 1) * BATCH // (SIGNERS_PER_PAGE * len(profiles)) + 1
-        page = wallet.signer_page(number, size=SIGNERS_PER_PAGE, focus=None if match or balances else focus,
-                                  named_keys=named_keys)
+        selected = balances[2] if balances and profiles and balances[2] in profiles else None
+        page = wallet.signer_page(int(balances[1]) if selected else number,
+                                  size=BATCH if selected else SIGNERS_PER_PAGE,
+                                  focus=None if match or balances else focus, named_keys=named_keys)
     except (WalletError, OSError, RuntimeError) as exc:
         summary = str(exc) if isinstance(exc, WalletError) else "The host could not read the public key list."
         return {"title": "ASI:chain Wallet", "revision": "unavailable", "focus": "wallet",
@@ -153,8 +152,8 @@ def view(ctx, focus, stage):
                 fields.update(faucet_url=profile.faucet_url, has_faucet_login=bool(profile.faucet_auth))
             root["networks"].append({"id": key, "editable": editable, **fields})
         revision += f"/{network_revision(profiles)}"
-        if balances:
-            root["balances"] = balance_page(page, profiles, int(balances[1]))
+        if selected:
+            root["balances"] = balance_page(page, profiles, selected)
     if assignments is not None:
         assignments["signer_names"] = page.extra_names
         root["assignments"] = assignments
@@ -186,7 +185,7 @@ def _faucet_options(fields, revision, profile_id):
         if url == "inherit":
             options["faucet_url"] = None
         else:
-            options["faucet_url"] = faucet_endpoint(url) if url != "" else ""
+            options["faucet_url"] = faucet_endpoint(url, allow_sfi=True) if url != "" else ""
     if "faucet_envelope" not in fields:
         return options
     envelope = fields.pop("faucet_envelope")

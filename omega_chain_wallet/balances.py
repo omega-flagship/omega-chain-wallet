@@ -1,5 +1,4 @@
 """Native balances and network-specific ASI faucet claims."""
-from concurrent.futures import ThreadPoolExecutor
 from hashlib import blake2b
 import json
 import os
@@ -12,11 +11,11 @@ from Crypto.Hash import keccak
 from dotenv import dotenv_values
 import httpx
 
-from .faucets import basic_login, faucet_endpoint, public_destination
+from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, public_destination
 from .networks import PUBLIC_RPC, resolve_network
 from .validation import WalletError
 
-# A balance batch divides a signer catalog page evenly for any network count.
+# Bound the number of serial observer reads in one view request.
 BATCH = 8
 SIGNERS_PER_PAGE = 32
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -106,69 +105,76 @@ def _read(fn, *args):
         return None, "Observer unavailable."
 
 
-def _read_observer(client, observer, rows, profiles, configured):
+def _read_observer(client, profile, rows):
     # A node has limited exploratory-query capacity. Reuse its session and read serially.
     deadline = monotonic() + 10
-    status, status_error = _read(_status, client, observer)
-    amounts = {}
+    status, error = _read(_status, client, profile.observer)
+    decimals = None
+    if not error:
+        decimals, error = _read(_decimals, status, profile)
+    symbol = status.get("nativeTokenSymbol") if not error else None
+    if not isinstance(symbol, str) or not symbol.isprintable() or len(symbol) > 24:
+        symbol = "ASI" if public_testnet(profile) else None
+    url = profile.effective_faucet_url
+    has_faucet = bool(url) if url is not None else public_testnet(profile) and _faucet_settings() is not None
     for row in rows:
-        profile = profiles[row["network"]]
-        decimals, error = (None, status_error) if status_error else _read(_decimals, status, profile)
-        row["decimals"] = decimals
-        has_faucet = bool(profile.faucet_url) if profile.faucet_url is not None else configured and public_testnet(profile)
-        row["faucet"] = not error and has_faucet
+        row.update(decimals=decimals, symbol=symbol,
+                   error=error, faucet=not error and has_faucet)
         if not row["faucet"]:
             row["faucet_hint"] = "Network unavailable" if has_faucet else "Faucet not configured"
-        address = row["address"]
         if not error:
-            if address not in amounts:
-                amounts[address] = (_read(_balance, client, observer, address) if monotonic() < deadline else
-                                    (None, "Observer timed out. Refresh to try again."))
-            row["amount"], error = amounts[address]
-        row["error"] = error
+            row["amount"], row["error"] = (_read(_balance, client, profile.observer, row["address"])
+                                           if monotonic() < deadline else (None, "Observer timed out."))
 
 
-def balance_page(page, profiles, requested):
-    total = page.count * len(profiles)
-    pages = max(1, (total + BATCH - 1) // BATCH)
-    number = min(requested, pages)
-    offset = (number - 1) * BATCH - (page.number - 1) * SIGNERS_PER_PAGE * len(profiles)
-    listed = list(profiles.items())
-    rows = []
-    for index in range(offset, min(offset + BATCH, len(page.entries) * len(listed))):
-        signer, net = divmod(index, len(listed))
-        key, name = page.entries[signer]
-        profile_id = listed[net][0]
-        rows.append({"key": key, "name": name, "address": native_address(key), "network": profile_id,
-                     "faucet": False})
+def balance_page(page, profiles, selected):
+    rows = [{"key": key, "name": name, "address": native_address(key), "network": selected, "faucet": False}
+            for key, name in page.entries]
     if rows:
-        configured = _faucet_settings() is not None
-        grouped = {}
-        for row in rows:
-            try:
-                profile = resolve_network(profiles, row["network"])
-            except WalletError as exc:
+        try:
+            profile = resolve_network(profiles, selected)
+        except WalletError as exc:
+            for row in rows:
                 row.update(error=str(exc), faucet_hint="Connection unavailable")
-                continue
-            grouped.setdefault(profile.observer, []).append(row)
-        if grouped:
-            with httpx.Client(timeout=3.0, trust_env=False) as client, ThreadPoolExecutor(max_workers=len(grouped)) as pool:
-                reads = [pool.submit(_read_observer, client, observer, batch, profiles, configured)
-                         for observer, batch in grouped.items()]
-                for read in reads:
-                    read.result()
-    return {"number": number, "pages": pages, "total": total, "rows": rows}
+        else:
+            with httpx.Client(timeout=3.0, trust_env=False) as client:
+                _read_observer(client, profile, rows)
+    return {"network": selected, "number": page.number, "pages": page.pages, "total": page.count, "rows": rows}
 
 
 def request_faucet(profile, key, *, principal=None, login=None, personal_url=False):
-    if profile.faucet_url is None and public_testnet(profile):
+    url = profile.effective_faucet_url
+    if url is None and public_testnet(profile):
         settings = _faucet_settings()
         if settings:
             base, user, password = settings
             return _transfer(profile, key, principal, base + "/transfer", (user, password) if user else None, False)
-    if not profile.faucet_url:
+    if not url:
         raise WalletError("Configure a faucet for this network in Networks.")
-    return _transfer(profile, key, principal, profile.faucet_url, login, personal_url)
+    endpoint = faucet_endpoint(url, allow_sfi=profile.is_sfi)
+    if endpoint == SFI_FAUCET and login is not None:
+        raise WalletError("The SFI HTTP faucet uses no authentication.")
+    return _transfer(profile, key, principal, endpoint, login, personal_url)
+
+
+def _faucet_rejection(body):
+    # Faucet diagnostics can include private node URLs and credentials. Only expose known reasons.
+    error = body.get("error") if isinstance(body, dict) else None
+    details = body.get("details") if isinstance(body, dict) else None
+    if error == "FAUCET: Balance retrieval failed" or (
+            error == "Validation Error" and details == "FAUCET: Unable to parse existing balance for address"):
+        return "The faucet could not read this address’s balance from its node. Try again in one minute."
+    threshold = "Address balance must be strictly below the pre-claim eligibility threshold."
+    if error == threshold or (error == "Validation Error" and details in (
+            threshold, "Address balance exceeds faucet eligibility threshold")):
+        return "This address already meets or exceeds the faucet’s balance limit."
+    if error == "Validation Error" and details == "Address must start with 1111":
+        return "The faucet rejected the address format. Check the faucet configured for this network."
+    if error == "FAUCET: Transfer failed":
+        if details == "Insufficient funds in faucet wallet":
+            return "The faucet wallet has insufficient funds. Its operator needs to refill it."
+        return "The faucet reported a transfer failure. Check the balance before requesting again."
+    return "The faucet rejected the request (HTTP 400). Check the faucet service for details."
 
 
 def _transfer(profile, key, principal, endpoint, login, personal_url):
@@ -196,9 +202,9 @@ def _transfer(profile, key, principal, endpoint, login, personal_url):
                     raise WalletError("The faucet requires a valid login. Check its network settings.")
                 if response.status_code == 429:
                     raise WalletError("The faucet rate limit was reached. Try again later.")
-                if response.status_code == 400:
-                    raise WalletError("The faucet declined the request. Check the balance and faucet eligibility.")
-                if not response.is_success or response.headers.get("content-encoding", "identity") != "identity":
+                rejected = response.status_code == 400
+                if (not rejected and not response.is_success
+                        or response.headers.get("content-encoding", "identity") != "identity"):
                     raise WalletError("Faucet response unavailable. Check the balance before requesting again.")
                 content = bytearray()
                 for chunk in response.iter_bytes(chunk_size=4096):
@@ -211,6 +217,8 @@ def _transfer(profile, key, principal, endpoint, login, personal_url):
         body = json.loads(content)
     except (ValueError, RecursionError):
         body = None
+    if rejected:
+        raise WalletError(_faucet_rejection(body))
     deploy_id = body.get("deploy_id") if isinstance(body, dict) else None
     if not isinstance(deploy_id, str) or not re.fullmatch(r"[0-9a-fA-F]{16,160}", deploy_id):
         raise WalletError("Faucet returned no valid deploy ID. Check the balance before requesting again.")
