@@ -1,6 +1,13 @@
 """Signer selection for policy-checked Hive actions using the chain-tools deployer."""
 
-from . import Wallet, WalletError
+from . import Wallet, WalletError, _signing_assignment
+from .networks import resolve_network
+
+
+def _matches_writer(profile, writer):
+    return (getattr(writer, "network", None), getattr(writer, "shard", None),
+            getattr(getattr(writer, "observer", None), "observer", None), getattr(writer, "base", None)) == (
+                profile.chain, profile.shard, profile.observer, profile.validator)
 
 
 def prepare_deploy(ctx, writer, term, *, fallback=None, required=None, owner_only=False):
@@ -11,12 +18,23 @@ def prepare_deploy(ctx, writer, term, *, fallback=None, required=None, owner_onl
     An effective No assignment setting raises WalletError before the writer is called.
     """
     assigned, profile = Wallet.from_env().selection_for_context(ctx)
-    if profile is not None:
-        # The caller owns this writer and may have already resolved a contract URI on it.
-        bound = (getattr(writer, "network", None), getattr(writer, "shard", None),
-                 getattr(getattr(writer, "observer", None), "observer", None), getattr(writer, "base", None))
-        if bound != (profile.chain, profile.shard, profile.observer, profile.validator):
-            raise WalletError("The assigned network differs from this app's configured network. Check the swarm or mind assignment.")
+    if profile is not None and not _matches_writer(profile, writer):
+        raise WalletError("The assigned network differs from this app's configured network. Check the swarm or mind assignment.")
+    return _prepare(assigned, writer, term, fallback, required, owner_only)
+
+
+def prepare_operator_deploy(ctx, writer, term, *, network, fallback=None, required=None, owner_only=False):
+    """Prepare a local operator's confirmed deployment on an explicitly selected saved network."""
+    actor = getattr(ctx, "actor", None) or {}
+    if (actor.get("kind") != "person" or actor.get("route") != "operator"
+            or actor.get("local_operator") is not True):
+        raise WalletError("Only the local Hive operator can select a deployment network.")
+    wallet = Wallet.from_env()
+    # Keep swarm membership, signer ownership and explicit signing opt-outs in force.
+    assigned, _ = wallet.selection_for_context(ctx)
+    profile = resolve_network(wallet.networks(), network)
+    if not _matches_writer(profile, writer):
+        raise WalletError("The selected wallet network changed. Refresh before confirming deployment.")
     return _prepare(assigned, writer, term, fallback, required, owner_only)
 
 
@@ -28,8 +46,7 @@ def prepare_assigned_deploy(ctx, term, *, fallback=None, required=None, owner_on
     if profile is None:
         writer = Deployer()
     else:
-        writer = Deployer(network=profile.chain, shard=profile.shard,
-                          observer_url=profile.observer, deploy_url=profile.validator)
+        writer = Deployer(wallet_profile=profile)
     return writer, _prepare(assigned, writer, term, fallback, required, owner_only)
 
 
@@ -39,7 +56,8 @@ def _prepare(assigned, writer, term, fallback, required, owner_only):
     signer = assigned or fallback
     if required and signer and signer.lower() != required.lower():
         raise WalletError("The assigned wallet differs from the signer required by this contract.")
-    signed = writer.prepare(term, wallet_public_key=signer) if signer else writer.prepare(term)
+    with _signing_assignment(assigned):
+        signed = writer.prepare(term, wallet_public_key=signer) if signer else writer.prepare(term)
     if required and signed["deployer"].lower() != required.lower():
         raise WalletError("The host signer differs from the signer required by this contract.")
     return signed

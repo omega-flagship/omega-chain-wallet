@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision
-from omega_chain_wallet.deploy import prepare_assigned_deploy, prepare_deploy
+from omega_chain_wallet.deploy import prepare_assigned_deploy, prepare_deploy, prepare_operator_deploy
 from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC
 
 
@@ -59,8 +59,8 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(self.wallet.selection_for_context(self.ctx), (None, None))
 
     def test_endpoint_validation_and_stale_assignment(self):
-        for updates in ({"observer": "https://example.com"}, {"validator": "http://user@localhost"},
-                        {"validator": "http://localhost:436/p"}, {"name": ""},
+        for updates in ({"observer": "ftp://example.com"}, {"validator": "http://user@localhost"},
+                        {"validator": "http://localhost:436/a/../p"}, {"name": ""},
                         {"observer": "http://127.0.0.1/?secret=x"}, {"observer": PUBLIC_RPC}):
             with self.subTest(updates=updates), self.assertRaises(WalletError):
                 self.wallet.save_network(None, self.fields | updates, revision=self.revision())
@@ -73,6 +73,35 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaises(WalletError):
             self.wallet.remove_network("host", revision=self.revision())
         self.assertIsNone(self.wallet.assignments("alpha").network)
+
+    def test_custom_connection_is_shared_only_after_the_operator_configures_it(self):
+        fields = self.fields | {"observer": "https://rpc.example.org/alpha/read/api/",
+                                "validator": "https://rpc.example.org/alpha/write/api"}
+        member = Wallet.from_env(principal="user:alice")
+        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
+            member.save_network(None, fields, revision=network_revision(member.networks()))
+        shared = self.wallet.save_network(None, fields, revision=self.revision())
+        personal = member.save_network(None, fields | {"name": "My network"}, revision=network_revision(member.networks()))
+        expected = ("https://rpc.example.org/alpha/read", "https://rpc.example.org/alpha/write")
+        for key in (shared, personal):
+            p = member.networks()[key]
+            self.assertEqual((p.observer, p.validator), expected)
+        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
+            member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://other.example.org"},
+                                revision=network_revision(member.networks()))
+
+    def test_sfi_profile_saves_and_reopens_for_operator_and_member(self):
+        fields = dict(name="SFI testnet", chain="sfi-testnet", shard="root",
+                      observer="http://3.68.98.65:83", validator="http://3.68.98.65:80/validator")
+        for principal in ("user:alice", None):
+            wallet = Wallet.from_env(principal=principal)
+            key = wallet.save_network(None, fields, revision=network_revision(wallet.networks()))
+            saved = Wallet.from_env(principal=principal).networks()[key]
+            self.assertEqual(saved.fields(), fields | {"validator": "http://3.68.98.65:80"})
+        for changes in ({"chain": "ASItestnet"}, {"shard": "testnet"}, {"observer": self.fields["observer"]},
+                        {"validator": PUBLIC_RPC + "/validator"}, {"validator": "http://3.68.98.65:81"}):
+            with self.subTest(changes=changes), self.assertRaises(WalletError):
+                NetworkProfile.parse(fields | changes)
 
     def test_edit_default_network_and_restore_host_settings(self):
         original = NetworkProfile.host()
@@ -131,3 +160,23 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(signed["data"]["validAfterBlockNumber"], 7)
         with patch.object(writer, "prepare", return_value=signed):
             self.assertEqual(prepare_deploy(self.ctx, writer, "Nil", required=signer, owner_only=True), signed)
+
+    def test_operator_deploy_requires_local_actor_saved_connection_and_enabled_signer(self):
+        key = self.wallet.save_network(None, self.fields, revision=self.revision())
+        operator = SimpleNamespace(swarm_id="alpha", actor={"swarm_id": "alpha", "kind": "person",
+                                                           "route": "operator", "local_operator": True})
+        writer = SimpleNamespace(network="labnet", shard="root", base=self.fields["validator"],
+                                 observer=SimpleNamespace(observer=self.fields["observer"]))
+        for ctx in (self.ctx, SimpleNamespace(**(vars(operator) | {"read_only": True})),
+                    SimpleNamespace(swarm_id="beta", actor=operator.actor),
+                    SimpleNamespace(swarm_id="alpha", actor=operator.actor | {"local_operator": False})):
+            with self.subTest(ctx=ctx), self.assertRaises(WalletError):
+                prepare_operator_deploy(ctx, writer, "Nil", network=key)
+        with self.assertRaisesRegex(WalletError, "saved network"):
+            prepare_operator_deploy(operator, writer, "Nil", network=self.fields["observer"])
+        self.wallet.save_network(key, self.fields | {"validator": "http://127.0.0.1:41913"}, revision=self.revision())
+        with self.assertRaisesRegex(WalletError, "selected wallet network changed"):
+            prepare_operator_deploy(operator, writer, "Nil", network=key)
+        self.assign(None, NO_ASSIGNMENT, "host")
+        with self.assertRaisesRegex(WalletError, "No assignment"):
+            prepare_operator_deploy(operator, writer, "Nil", network=key)
