@@ -600,9 +600,9 @@ function renderBalanceNetworks() {
   if (!networks.length) el('balance-status').textContent = 'Sign in to view your balances.';
 }
 
-async function selectBalanceNetwork() {
+async function selectBalanceNetwork(force = false) {
   const network = el('balance-network').value;
-  if (network === (balanceSnapshot?.network || '')) return;
+  if (!force && network === (balanceSnapshot?.network || '')) return;
   resetBalances();
   if (!network) return;
   el('balance-network').value = network;
@@ -963,7 +963,7 @@ function selectTab(tab) {
     'tab-signers': 'Signing keys', 'tab-networks': 'ASI:chain networks', 'tab-balances': 'Native Balances', 'tab-assignments': 'Wallet assignments',
   }[tab.id];
   el('algorithm').hidden = tab.id !== 'tab-signers';
-  const refreshLabel = tab.id === 'tab-balances' ? 'Refresh network list' : 'Refresh wallet';
+  const refreshLabel = tab.id === 'tab-balances' ? 'Refresh balances' : 'Refresh wallet';
   el('refresh').title = refreshLabel;
   el('refresh').setAttribute('aria-label', refreshLabel);
   showFreshness();
@@ -1018,9 +1018,19 @@ el('network-editor').onkeydown = event => {
   if (event.key === 'Escape') el('cancel-network').click();
   if (event.key === 'Enter' && event.target.matches('input')) el('save-network').click();
 };
-el('refresh').onclick = () => { clearNetworkMessages(); clearAssignmentMessages(); el('notice').textContent = ''; load('page-' + page); };
+el('refresh').onclick = async () => {
+  const selectedNetwork = el('panel-balances').hidden ? '' : el('balance-network').value;
+  clearNetworkMessages();
+  clearAssignmentMessages();
+  el('notice').textContent = '';
+  const graph = await load('page-' + page);
+  if (selectedNetwork && graph && networks.some(profile => profile.id === selectedNetwork)) {
+    el('balance-network').value = selectedNetwork;
+    await selectBalanceNetwork(true);
+  }
+};
 el('retry').onclick = () => load('page-' + page);
-el('balance-network').onchange = selectBalanceNetwork;
+el('balance-network').onchange = () => selectBalanceNetwork();
 el('balance-page-size').onchange = () => {
   balancePage = 1;
   renderBalancePage();

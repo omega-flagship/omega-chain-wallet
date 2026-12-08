@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omega-chain-wallet"
-version = "0.12.2"
+version = "0.12.3"
 description = "Host-side F1R3node signing key storage for OmegaHive"
 requires-python = ">=3.12"
 dependencies = ["coincurve>=20,<22", "cryptography>=42", "httpx>=0.27,<1", "pycryptodome>=3.20,<4", "python-dotenv>=1,<2"]
