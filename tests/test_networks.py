@@ -1,4 +1,6 @@
 import os
+import socket
+from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -7,7 +9,7 @@ from unittest.mock import patch
 
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision
 from omega_chain_wallet.deploy import prepare_assigned_deploy, prepare_deploy, prepare_operator_deploy
-from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC
+from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC, resolve_network
 
 
 class NetworkTests(unittest.TestCase):
@@ -84,9 +86,57 @@ class NetworkTests(unittest.TestCase):
         for key in (shared, personal):
             p = member.networks()[key]
             self.assertEqual((p.observer, p.validator), expected)
+        self.assertEqual(resolve_network(member.networks(), personal), member.networks()[personal])
         mixed = member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://8.8.8.8"},
                                     revision=network_revision(member.networks()))
         self.assertEqual(member.networks()[mixed].validator, "https://8.8.8.8")
+
+    def test_personal_rpc_rejects_nonpublic_addresses_on_save_and_use(self):
+        member = Wallet.from_env(principal="user:alice")
+        blocked = (
+            "http://127.0.0.1:40953",
+            "http://10.0.0.5:8080",
+            "http://169.254.169.254",
+            "http://[::1]:8080",
+            "http://0.0.0.0:40453",
+            "http://private-rpc.example.test:8080",
+        )
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            address = "10.0.0.5" if host == "private-rpc.example.test" else host
+            parsed = ip_address(address)
+            family = socket.AF_INET6 if parsed.version == 6 else socket.AF_INET
+            sockaddr = ((str(parsed), port, 0, 0) if family == socket.AF_INET6
+                        else (str(parsed), port))
+            return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+        for index, endpoint in enumerate(blocked):
+            fields = {"name": f"Blocked {index}", "chain": "labnet", "shard": "root",
+                      "observer": endpoint, "validator": "http://8.8.8.8:8080"}
+            with self.subTest(endpoint=endpoint):
+                with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    with self.assertRaisesRegex(WalletError, "must resolve to public addresses"):
+                        member.save_network(None, fields, revision=network_revision(member.networks()))
+
+                key = "personal-" + f"{index:024x}"
+                profile = NetworkProfile.parse(fields)
+                with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    with self.assertRaisesRegex(WalletError, "must resolve to public addresses"):
+                        resolve_network({key: profile}, key)
+
+    def test_personal_standard_local_and_operator_shared_pairs_still_save(self):
+        member = Wallet.from_env(principal="user:alice")
+        local = {"name": "Local shard", "chain": "labnet", "shard": "root",
+                 "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"}
+        local_key = member.save_network(None, local, revision=network_revision(member.networks()))
+        self.assertEqual(resolve_network(member.networks(), local_key), NetworkProfile.parse(local))
+
+        shared = self.fields | {"name": "Operator shared"}
+        self.wallet.save_network(None, shared, revision=self.revision())
+        personal_shared = shared | {"name": "Member copy"}
+        shared_key = member.save_network(None, personal_shared,
+                                         revision=network_revision(member.networks()))
+        self.assertEqual(resolve_network(member.networks(), shared_key), NetworkProfile.parse(personal_shared))
 
     def test_sfi_profile_saves_and_reopens_for_operator_and_member(self):
         fields = dict(name="SFI testnet", chain="sfi-testnet", shard="root",
