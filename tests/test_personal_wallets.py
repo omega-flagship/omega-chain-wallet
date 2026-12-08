@@ -325,8 +325,8 @@ class PersonalWalletTests(unittest.TestCase):
         local = dict(name="Local shard", chain="lab", shard="root", observer="http://127.0.0.1:40453",
                      validator="http://127.0.0.1:40413")
         self.assertEqual(act(self.alice, "save-network", **local)["status"], "done")
-        extra = local | {"name": "Other shard", "observer": "http://127.0.0.1:40953",
-                         "validator": "http://127.0.0.1:40913"}
+        extra = local | {"name": "Other shard", "observer": "http://3.68.98.65:86",
+                         "validator": "http://3.68.98.65:87"}
         self.assertEqual(act(self.alice, "save-network", **extra)["status"], "done")
         shared = self.host.save_network(None, extra, revision=network_revision(self.host.networks()))
         mine = extra | {"name": "Trader shard"}

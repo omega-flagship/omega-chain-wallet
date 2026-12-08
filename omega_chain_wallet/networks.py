@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from .faucets import SFI_FAUCET, faucet_endpoint, faucet_uses_https
+from .faucets import SFI_FAUCET, faucet_endpoint, faucet_uses_https, require_public_endpoint
 from .validation import WalletError, _name
 
 HOST = "host"
@@ -144,4 +144,19 @@ def resolve_network(profiles, key):
     profile = profiles.get(profile_id(key))
     if profile is None:
         raise WalletError("Choose a saved network.")
+    if key.startswith(PERSONAL_PREFIX):
+        check_personal_connection(profile, profiles)
     return profile
+
+
+def check_personal_connection(profile, profiles):
+    """Allow the standard local pair, operator-shared pairs, or public RPC hosts."""
+    pair = (profile.observer, profile.validator)
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        if pair == (f"http://{host}:40453", f"http://{host}:40413"):
+            return
+    if any(pair == (shared.observer, shared.validator)
+           for key, shared in profiles.items() if not key.startswith(PERSONAL_PREFIX)):
+        return
+    require_public_endpoint(profile.observer)
+    require_public_endpoint(profile.validator)

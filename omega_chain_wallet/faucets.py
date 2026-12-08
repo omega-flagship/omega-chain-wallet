@@ -56,21 +56,36 @@ def basic_login(user, password):
     return user, password
 
 
-def public_destination(endpoint):
-    """Pin a personal faucet to a public IP and preserve its original host for HTTP and TLS."""
-    url = httpx.URL(endpoint)
+def _public_addresses(url, *, unresolved_message, private_message):
     try:
-        results = socket.getaddrinfo(url.host, url.port or (443 if url.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        results = socket.getaddrinfo(url.host, url.port or (443 if url.scheme == "https" else 80),
+                                     type=socket.SOCK_STREAM)
         addresses = [ip_address(item[4][0]) for item in results]
     except (ValueError, OSError):
-        raise WalletError("Could not resolve the faucet address.") from None
+        raise WalletError(unresolved_message) from None
+    if not addresses:
+        raise WalletError(unresolved_message)
     for addr in addresses:
         if (not addr.is_global or addr.is_multicast or getattr(addr, "ipv4_mapped", None)
                 or getattr(addr, "sixtofour", None) or getattr(addr, "teredo", None)
                 or addr in _NAT64):
-            raise WalletError("Personal faucets must resolve to a public address.")
-    if not addresses:
-        raise WalletError("Could not resolve the faucet address.")
+            raise WalletError(private_message)
+    return addresses
+
+
+def require_public_endpoint(endpoint):
+    """Reject personal RPC endpoints that resolve to any non-public address."""
+    _public_addresses(httpx.URL(endpoint),
+                      unresolved_message="Could not resolve the network endpoint address.",
+                      private_message="Personal network endpoints must resolve to public addresses.")
+
+
+def public_destination(endpoint):
+    """Pin a personal faucet to a public IP and preserve its original host for HTTP and TLS."""
+    url = httpx.URL(endpoint)
+    addresses = _public_addresses(url,
+                                  unresolved_message="Could not resolve the faucet address.",
+                                  private_message="Personal faucets must resolve to a public address.")
     options = {"headers": {"Host": url.netloc.decode("ascii")}}
     if url.scheme == "https":
         options["extensions"] = {"sni_hostname": url.host}

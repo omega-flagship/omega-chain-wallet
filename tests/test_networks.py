@@ -75,18 +75,18 @@ class NetworkTests(unittest.TestCase):
         self.assertIsNone(self.wallet.assignments("alpha").network)
 
     def test_custom_connection_is_available_to_personal_and_shared_profiles(self):
-        fields = self.fields | {"observer": "https://rpc.example.org/alpha/read/api/",
-                                "validator": "https://rpc.example.org/alpha/write/api"}
+        fields = self.fields | {"observer": "https://93.184.216.34:8443/alpha/read/api/",
+                                "validator": "https://93.184.216.34:8444/alpha/write/api"}
         member = Wallet.from_env(principal="user:alice")
         personal = member.save_network(None, fields | {"name": "My network"}, revision=network_revision(member.networks()))
         shared = self.wallet.save_network(None, fields, revision=self.revision())
-        expected = ("https://rpc.example.org/alpha/read", "https://rpc.example.org/alpha/write")
+        expected = ("https://93.184.216.34:8443/alpha/read", "https://93.184.216.34:8444/alpha/write")
         for key in (shared, personal):
             p = member.networks()[key]
             self.assertEqual((p.observer, p.validator), expected)
-        mixed = member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://other.example.org"},
+        mixed = member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://8.8.8.8"},
                                     revision=network_revision(member.networks()))
-        self.assertEqual(member.networks()[mixed].validator, "https://other.example.org")
+        self.assertEqual(member.networks()[mixed].validator, "https://8.8.8.8")
 
     def test_sfi_profile_saves_and_reopens_for_operator_and_member(self):
         fields = dict(name="SFI testnet", chain="sfi-testnet", shard="root",
