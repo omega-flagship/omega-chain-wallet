@@ -145,6 +145,17 @@ class NetworkTests(unittest.TestCase):
             self.wallet.save_network("host", NetworkProfile.host().fields(), revision=self.revision())
         self.assertEqual(self.wallet.networks()["host"], original)
 
+    def test_partial_host_config_keeps_legacy_defaults(self):
+        with patch.dict(os.environ, {"CHAIN_NETWORK_ID": "labnet"}, clear=True):
+            self.assertEqual(NetworkProfile.host().fields(), {
+                "name": "Hive network", "chain": "labnet", "shard": "root",
+                "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"})
+        with patch.dict(os.environ, {"CHAIN_OBSERVER_URL": "http://127.0.0.1:40453",
+                                     "CHAIN_DEPLOY_URL": "http://127.0.0.1:40413"}, clear=True):
+            self.assertEqual(NetworkProfile.host().fields(), {
+                "name": "Hive network", "chain": "testnet", "shard": "root",
+                "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"})
+
     def test_bound_and_routable_deploys(self):
         try:
             from omega_chain_deploy import Deployer

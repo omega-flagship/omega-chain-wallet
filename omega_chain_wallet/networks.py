@@ -108,10 +108,18 @@ class NetworkProfile:
 
     @classmethod
     def host(cls):
-        return cls.parse({"name": "Hive network", "chain": os.getenv("CHAIN_NETWORK_ID") or "ASItestnet",
-                          "shard": os.getenv("CHAIN_SHARD_ID") or "testnet",
-                          "observer": os.getenv("CHAIN_OBSERVER_URL") or PUBLIC_RPC,
-                          "validator": os.getenv("CHAIN_DEPLOY_URL") or PUBLIC_RPC + "/validator"})
+        configured = {key: os.getenv(key) for key in (
+            "CHAIN_NETWORK_ID", "CHAIN_SHARD_ID", "CHAIN_OBSERVER_URL", "CHAIN_DEPLOY_URL")}
+        if not any(configured.values()):
+            defaults = {"chain": "ASItestnet", "shard": "testnet", "observer": PUBLIC_RPC,
+                        "validator": PUBLIC_RPC + "/validator"}
+        else:
+            defaults = {"chain": "testnet", "shard": "root", "observer": "http://127.0.0.1:40453",
+                        "validator": "http://127.0.0.1:40413"}
+        return cls.parse({"name": "Hive network", "chain": configured["CHAIN_NETWORK_ID"] or defaults["chain"],
+                          "shard": configured["CHAIN_SHARD_ID"] or defaults["shard"],
+                          "observer": configured["CHAIN_OBSERVER_URL"] or defaults["observer"],
+                          "validator": configured["CHAIN_DEPLOY_URL"] or defaults["validator"]})
 
     def fields(self):
         return {"name": self.name, "chain": self.chain, "shard": self.shard,
