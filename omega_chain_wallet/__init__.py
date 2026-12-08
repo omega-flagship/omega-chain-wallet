@@ -1007,6 +1007,11 @@ class Wallet:
         """Resolve only the actor and swarm supplied by Hive for this host-side action."""
         return self._selection(ctx)[:2]
 
+    def selection_with_grant(self, ctx):
+        """(signer, network profile, owner grant or None) for this host-side action: the owner-made assignment's grant
+        carries its signer, fee allowance and generation, checked again under the vault lock when the deploy is signed."""
+        return self._selection(ctx)
+
     def _selection(self, ctx):
         swarm = _scope_id(getattr(ctx, "swarm_id", None))
         actor = getattr(ctx, "actor", None) or {}

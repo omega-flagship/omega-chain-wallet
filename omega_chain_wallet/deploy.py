@@ -4,10 +4,18 @@ from . import Wallet, WalletError, _signing_assignment
 from .networks import resolve_network
 
 
+def _select(wallet, ctx):
+    """(signer, profile, owner grant): a wallet without owner mode (an older or stand-in wallet) has no grant to give."""
+    if hasattr(wallet, "selection_with_grant"):
+        return wallet.selection_with_grant(ctx)
+    return (*wallet.selection_for_context(ctx), None)
+
+
 def _matches_writer(profile, writer):
-    return (getattr(writer, "network", None), getattr(writer, "shard", None),
-            getattr(getattr(writer, "observer", None), "observer", None), getattr(writer, "base", None)) == (
-                profile.chain, profile.shard, profile.observer, profile.validator)
+    matches = (getattr(writer, "network", None), getattr(writer, "shard", None),
+               getattr(getattr(writer, "observer", None), "observer", None), getattr(writer, "base", None)) == (
+                   profile.chain, profile.shard, profile.observer, profile.validator)
+    return matches and (not profile.pin_endpoints or getattr(writer, "pinned_wallet_profile", False))
 
 
 def prepare_deploy(ctx, writer, term, *, fallback=None, required=None, owner_only=False):
@@ -17,7 +25,7 @@ def prepare_deploy(ctx, writer, term, *, fallback=None, required=None, owner_onl
     Inheritance can use the caller's existing wallet or host file configuration.
     An effective No assignment setting raises WalletError before the writer is called.
     """
-    assigned, profile, grant = Wallet.from_env()._selection(ctx)
+    assigned, profile, grant = _select(Wallet.from_env(), ctx)
     if profile is not None and not _matches_writer(profile, writer):
         raise WalletError("The assigned network differs from this app's configured network. Check the swarm or mind assignment.")
     return _prepare(assigned, writer, term, fallback, required, owner_only, grant)
@@ -42,11 +50,13 @@ def prepare_assigned_deploy(ctx, term, *, fallback=None, required=None, owner_on
     """For network-independent terms, return the resolved writer and its signed deploy together."""
     from omega_chain_deploy import Deployer
 
-    assigned, profile, grant = Wallet.from_env()._selection(ctx)
+    assigned, profile, grant = _select(Wallet.from_env(), ctx)
     if profile is None:
         writer = Deployer()
     else:
         writer = Deployer(wallet_profile=profile)
+        if profile.pin_endpoints and getattr(writer, "pinned_wallet_profile", False) is not True:
+            raise WalletError("Personal network deploys require DNS-pinned chain-tools support.")
     return writer, _prepare(assigned, writer, term, fallback, required, owner_only, grant)
 
 

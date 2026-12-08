@@ -176,7 +176,7 @@ class OwnerOnly(unittest.TestCase):
         _, r = self._save(self.alice, chain="local", shard="root",
                           observer="http://127.0.0.1:8700", validator="http://127.0.0.1:8701")
         self.assertEqual(r["status"], "refused", r)
-        self.assertIn("supported network preset", r["message"])
+        self.assertRegex(r["message"], "supported network preset|must resolve to public addresses")
         _, r = self._save(self.alice, name="My testnet")
         self.assertEqual(r["status"], "done", r)
 

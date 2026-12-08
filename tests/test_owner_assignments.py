@@ -153,7 +153,7 @@ class OwnerAssignments(unittest.TestCase):
         key = self.local_network()
         self.assign(self.alice, "a_m1", self.key, network=key)
         m1 = mind_ctx("a_m1", "s_defi", "user:alice")
-        _, profile, grant = Wallet.from_env()._selection(m1)
+        _, profile, grant = Wallet.from_env().selection_with_grant(m1)
         self.assertEqual(profile.observer, "http://127.0.0.1:40453")
         # the same saved network, edited to another connection while the action is in flight
         moved = lambda: self.local_network("http://localhost:40453", "http://localhost:40413", key=key)
@@ -186,7 +186,7 @@ class OwnerAssignments(unittest.TestCase):
         with self.assertRaisesRegex(WalletError, "absent"):
             Wallet.from_env().sign_digest(self.key, bytes(32))
         self.assertEqual(self.assign(self.bob, "b_m2", self.bob_key)["status"], "done")
-        bob_grant = Wallet.from_env()._selection(mind_ctx("b_m2", "s_bobs", "user:bob"))[2]
+        bob_grant = Wallet.from_env().selection_with_grant(mind_ctx("b_m2", "s_bobs", "user:bob"))[2]
         self.assertIsNotNone(bob_grant)
         with _signing_assignment(bob_grant.public, bob_grant), self.assertRaisesRegex(WalletError, "absent"):
             Wallet.from_env().sign_digest(self.key, bytes(32))
