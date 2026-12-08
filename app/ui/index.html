@@ -14,8 +14,9 @@
     <div role="tablist" aria-label="ASI:chain Wallet">
       <button role="tab" id="tab-signers" aria-selected="true" aria-controls="panel-signers">Signers</button>
       <button role="tab" id="tab-networks" aria-selected="false" aria-controls="panel-networks" tabindex="-1">Networks</button>
-      <button role="tab" id="tab-balances" aria-selected="false" aria-controls="panel-balances" tabindex="-1">Native Balances</button>
+      <button role="tab" id="tab-balances" aria-selected="false" aria-controls="panel-balances" tabindex="-1">Native balances</button>
       <button role="tab" id="tab-assignments" aria-selected="false" aria-controls="panel-assignments" tabindex="-1">Assignments</button>
+      <button role="tab" id="tab-tools" aria-selected="false" aria-controls="panel-tools" tabindex="-1" hidden>Chain tools</button>
     </div>
     <div class="page-header">
       <div class="page-identity"><h2 id="page-title">Signing keys</h2><span id="algorithm" class="chip">F1R3node · secp256k1</span></div>
@@ -190,6 +191,43 @@
           </div>
         </dialog>
       </div>
+      <div id="mind-assignments" hidden>
+        <p id="mind-intro">Give one of your minds one of your signers. It can then sign through apps in the swarm it is in, only when you own that swarm, and only up to the fee allowance you set. Signing actions still ask or follow the app's policy, and no mind can ever see or export a key.</p>
+        <p id="mind-notice" role="status"></p>
+        <p id="mind-empty" hidden>You have no minds yet. Minds you own appear here.</p>
+        <table id="mind-table" hidden>
+          <caption>Your minds</caption>
+          <thead><tr><th scope="col">Mind</th><th scope="col">Signer</th><th scope="col">Fee allowance</th><th scope="col">Action</th></tr></thead>
+          <tbody id="mind-rows"></tbody>
+        </table>
+        <dialog id="mind-dialog" aria-labelledby="mind-title" aria-describedby="mind-scope">
+          <h2 id="mind-title"></h2>
+          <p id="mind-scope"></p>
+          <div class="assignment-fields">
+            <label>Signer<select id="mind-signer"></select></label>
+            <small id="mind-pages" hidden></small>
+            <label>Network<select id="mind-network"></select></label>
+            <label>Fee allowance (ASI)<input id="mind-cap" inputmode="decimal" required autocomplete="off" spellcheck="false" aria-describedby="mind-cap-hint"></label>
+            <small id="mind-cap-hint">The most this mind may spend on fees with this signer. Each deploy counts its maximum fee. Saving starts a fresh allowance.</small>
+          </div>
+          <p id="mind-feedback" role="alert"></p>
+          <div class="actions">
+            <button type="button" id="mind-remove" hidden>Remove</button>
+            <button type="button" id="mind-cancel">Cancel</button>
+            <button class="primary" id="mind-save" type="button">Save assignment</button>
+          </div>
+        </dialog>
+      </div>
+    </section>
+    <section role="tabpanel" id="panel-tools" aria-labelledby="tab-tools" hidden>
+      <p id="tools-access">Chain tools let a mind read the ASI:chain network: status, finalized blocks and contract queries. They never sign or spend. Switch them on for any of your own minds.</p>
+      <p id="tools-notice" role="status"></p>
+      <p id="tools-empty" hidden>You have no minds yet. Minds you own appear here.</p>
+      <table id="tools-table" hidden>
+        <caption>Your minds</caption>
+        <thead><tr><th scope="col">Mind</th><th scope="col">Chain tools</th></tr></thead>
+        <tbody id="tools-rows"></tbody>
+      </table>
     </section>
   </main>
   <script type="module" src="./app.js"></script>

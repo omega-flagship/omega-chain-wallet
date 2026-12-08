@@ -1,6 +1,18 @@
-"""OmegaHive signer management. Only public metadata leaves the host wallet."""
+"""OmegaHive signer management. Only public metadata leaves the host wallet.
+
+Owner-only person app: placement "person" with person_privacy "owner" (plugin.json). The hive gives each person who
+opens the wallet their own private swarm, made on first open, and the wallet answers only that swarm's owner: the local
+operator, minds, admins looking into someone else's space and every other person are refused before any store is read
+(the hive returns 403 program_refused). Inside, the owner is the sole keeper of a wallet of their own: its own vault
+and wrapping key under <wallet roots>/people/<hash>/, driven through the host-keeper paths. With the hive's minds:own
+capability the owner also gets a Chain tools switch for each of their own minds, and can assign one of their own
+signers to one of their own minds, with a fee allowance. That mind then signs through apps in the
+swarm it is in only when the owner owns that swarm: the wallet resolves the acting swarm owner's own wallet and that
+mind's entry, nothing else. Minds never reach this app, so they can never see, manage or export a key.
+"""
 import asyncio
 import base64
+from pathlib import Path
 import binascii
 import json
 import re
@@ -14,8 +26,9 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
 from omega_chain_wallet.faucets import basic_login, faucet_endpoint, faucet_uses_https
-from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile, resolve_network
-from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
+from omega_chain_wallet.networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, resolve_network
+from omega_chain_wallet import (FEE_CAP_MAX, NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision,
+                                wallet_revision)
 from omega_chain_wallet.validation import WalletPartlyChanged
 
 
@@ -53,6 +66,12 @@ def describe():
                  "params": {"profile": "Unused saved network"}},
                 {"id": "request-faucet", "label": "Request faucet funds", "applies_to": [],
                  "params": {"profile": "Saved network with a faucet", "signer": "Registered public key"}},
+                {"id": "chain-tools", "label": "Chain tools for a mind", "applies_to": [],
+                 "params": {"mind": "One of your own minds", "on": "Switch read-only chain tools on or off"}},
+                {"id": "assign-mind", "label": "Assign a signer to one of your minds", "applies_to": [],
+                 "params": {"mind": "One of your own minds", "signer": "One of your signers, or empty to remove",
+                            "network": "Saved network, or empty for the wallet default",
+                            "fee_cap": "Fee allowance in the chain's smallest unit"}},
                 {"id": "assign", "label": "Set wallet assignment", "applies_to": [],
                  "params": {"mind": "Target mind in this swarm, or empty for the swarm default",
                             "network": "Saved network, or empty to inherit",
@@ -78,6 +97,98 @@ def _member(identity, swarm):
     return None
 
 
+PRIVATE = "This wallet is private to its owner."
+
+
+def _owner_only_manifest():
+    """Owner-only is opt-in: on when this release's plugin.json declares placement "person" with person_privacy
+    "owner" (the host enforces the same declaration). Otherwise the upstream operator and member model, with swarm and
+    mind assignments, runs unchanged."""
+    try:
+        manifest = json.loads(Path(__file__).with_name("plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(manifest, dict) and manifest.get("placement") == "person"
+            and manifest.get("person_privacy") == "owner")
+
+
+OWNER_ONLY = _owner_only_manifest()
+_PRINCIPAL = re.compile(r"user:[A-Za-z0-9_.@-]{1,128}")
+
+
+def _owner(ctx, identity):
+    """The signed-in person whose own private, unshared, open swarm this is, or None. The identity is the hive's
+    (viewer for reads, actor for actions); the swarm row is the host's."""
+    if not isinstance(identity, dict) or identity.get("kind") != "person" or identity.get("local_operator") is not False:
+        return None
+    principal = identity.get("principal")
+    swarm = getattr(ctx, "swarm", None) or {}
+    sid = getattr(ctx, "swarm_id", None)
+    if (not isinstance(principal, str) or not _PRINCIPAL.fullmatch(principal) or principal == "user:operator"
+            or not sid or identity.get("swarm_id") != sid or swarm.get("id") != sid
+            or swarm.get("owner") != principal or swarm.get("visibility") != "private"
+            or swarm.get("shared_with") not in (None, "", "[]", []) or swarm.get("archived_at")):
+        return None
+    return principal
+
+
+_ready = set()
+
+
+def _personal_wallet(owner):
+    """The owner's own wallet: its own vault and wrapping key, found from their principal (a hash, so a listing names
+    nobody). Zero setup: made on the owner's first use; initialize() keeps an existing one as it is."""
+    wallet = Wallet.for_person(owner, create=True)
+    key = str(wallet.vault)
+    if key not in _ready:
+        wallet.initialize()
+        _ready.add(key)
+    return wallet
+
+
+def _own_minds(ctx):
+    """The owner's own minds ({id, name, swarm_id, chain_tools}) from the hive, or None where it offers no minds:own."""
+    own = getattr(ctx, "own_minds", None)
+    if not callable(own):
+        return None
+    try:
+        return [{"id": m["id"], "name": m["name"], "swarm_id": m.get("swarm_id"), "chain_tools": m.get("chain_tools")}
+                for m in own()]
+    except Exception:  # noqa: BLE001  (an older hive or a refused read: no switch shown)
+        return None
+
+
+def _chain_minds(ctx, minds=None):
+    """The owner's own minds with their Chain tools switch, or None where the hive offers no minds:own."""
+    minds = _own_minds(ctx) if minds is None else minds
+    if minds is None:
+        return None
+    return [{"id": m["id"], "name": m["name"], "on": bool(m["chain_tools"])} for m in minds]
+
+
+_SWARM_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def _mind_assignments(wallet, minds):
+    """Owner mode: each of the owner's minds with the signer, network and fee allowance assigned from this wallet.
+    Returns the block for the page, its revision part and the signers it names."""
+    record, spend, revision = wallet.delegations()
+    rows = []
+    for m in minds:
+        swarm = m["swarm_id"] if isinstance(m["swarm_id"], str) and _SWARM_ID.fullmatch(m["swarm_id"]) else None
+        entry = record.get(swarm, {}).get(m["id"]) if swarm else None
+        row = {"id": m["id"], "name": m["name"], "swarm_id": swarm, "signer": None, "network": None, "fee_cap": None,
+               "spent": None}
+        if entry:
+            charged = spend.get(swarm, {}).get(m["id"])
+            row.update(signer=entry["signer"], network=entry["network"], fee_cap=str(entry["fee_cap"]),
+                       spent=str(charged["spent"] if charged and charged["generation"] == entry["generation"] else 0))
+        rows.append(row)
+    stable = [{k: v for k, v in row.items() if k != "spent"} for row in rows]
+    return {"minds": rows, "fee_decimals": 8}, f"{revision}/{wallet_revision(stable)[:20]}", \
+        {row["signer"] for row in rows if row["signer"]}
+
+
 def _owns_swarm(ctx, principal):
     return principal is not None and (getattr(ctx, "swarm", None) or {}).get("owner") == principal
 
@@ -100,18 +211,35 @@ def view(ctx, focus, stage):
     balances = re.fullmatch(r"balances-([1-9][0-9]{0,8})-(host|(?:net|personal)-[0-9a-f]{24})", focus or "")
     viewer = getattr(ctx, "viewer", None)
     swarm = getattr(ctx, "swarm_id", None)
-    operator = _operator(viewer, "operator")
-    principal = _member(viewer, swarm)
+    owner = _owner(ctx, viewer) if OWNER_ONLY else None
+    if OWNER_ONLY and owner is None and viewer is None:
+        # no identity at all (the standalone contract checker): the empty private card, no store read
+        return {"title": "ASI:chain Wallet", "revision": "private", "focus": "wallet",
+                "items": [{"id": "wallet", "kind": "wallet", "label": "Private wallet", "summary": PRIVATE}], "links": []}
+    if OWNER_ONLY and owner is None:
+        raise PermissionError(PRIVATE)   # before any store is read: nothing about any wallet reaches a non-owner
+    if OWNER_ONLY:
+        operator = True  # the owner keeps their own wallet: upstream's keeper paths, in their own vault only
+        principal = None
+    else:
+        operator = _operator(viewer, "operator")
+        principal = _member(viewer, swarm)
     assignments = None
     profiles = None
     named_keys = set()
+    own_minds = mind_block = None
     try:
-        wallet = Wallet.from_env(principal=principal)
+        wallet = _personal_wallet(owner) if OWNER_ONLY else Wallet.from_env(principal=principal)
         if operator or principal:
             profiles = wallet.networks()
         if operator:
             host_network = NetworkProfile.host().fields()
-        if swarm and (operator or _owns_swarm(ctx, principal)) and viewer.get("swarm_id") == swarm:
+        if OWNER_ONLY:
+            own_minds = _own_minds(ctx)
+            if own_minds is not None:
+                mind_block, mind_revision, keys = _mind_assignments(wallet, own_minds)
+                named_keys.update(keys)
+        elif swarm and (operator or _owns_swarm(ctx, principal)) and viewer.get("swarm_id") == swarm:
             settings = wallet.assignments(swarm)
             minds = [{"id": m["id"], "name": m["name"], "signer": settings.minds.get(m["id"]),
                       "network": settings.mind_networks.get(m["id"])}
@@ -137,6 +265,10 @@ def view(ctx, focus, stage):
             "pages": page.pages, "count": page.count}
     if principal:
         root["personal_wallet"] = True
+    if owner:
+        root["personal_wallet"] = True
+        if own_minds is not None:
+            root["chain_tools"] = _chain_minds(ctx, own_minds)
     if operator or principal:
         der = _import_recipient().public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -159,6 +291,10 @@ def view(ctx, focus, stage):
         assignments["signer_names"] = page.extra_names
         root["assignments"] = assignments
         revision += f"/{settings.revision}/{wallet_revision(assignments)[:20]}"
+    if mind_block is not None and profiles is not None:
+        mind_block["signer_names"] = page.extra_names
+        root["mind_assignments"] = mind_block
+        revision += f"/{mind_revision}"
     if "balances" in root:
         revision += f"/balances-{wallet_revision(root['balances'])}"
     items = [root]
@@ -210,14 +346,83 @@ def _faucet_options(fields, revision, profile_id):
     return options
 
 
+def _fee_cap(value):
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        value = int(value)
+    if type(value) is not int or not 0 < value <= FEE_CAP_MAX:
+        raise WalletError("Set a fee allowance for this mind.")
+    return value
+
+
+def _assign_mind(ctx, wallet, params, revision, match):
+    """Owner mode: one of the owner's signers to one of the owner's own minds, in the swarm that mind is in."""
+    if not match[2] or not match[3]:
+        raise WalletChanged("Refresh the wallet before assigning a signer.")
+    if (set(params) - {"base_revision", "mind", "signer", "network", "fee_cap"}
+            or not isinstance(params.get("mind"), str) or not isinstance(params.get("signer"), str)
+            or not isinstance(params.get("network", ""), str)):
+        raise WalletError("Choose one of your minds and one of your signers.")
+    minds = _own_minds(ctx)
+    mind = next((m for m in minds or () if m["id"] == params["mind"]), None)
+    if mind is None:
+        raise WalletError("Choose one of your own minds.")
+    swarm = mind["swarm_id"]
+    if not isinstance(swarm, str) or not _SWARM_ID.fullmatch(swarm):
+        raise WalletError("This mind is not in a swarm yet.")
+    # The page revision's third part is the assignment record's own revision.
+    current = wallet.delegations()[2]
+    if match[3] != current:
+        raise WalletChanged("Your mind assignments changed. Refresh and try again.")
+    signer = params["signer"] or None
+    wallet.delegate(swarm, mind["id"], signer, revision=current, shared=Wallet.from_env(),
+                    network=params.get("network") or None,
+                    fee_cap=_fee_cap(params.get("fee_cap")) if signer else None,
+                    catalog_revision=revision, networks_revision=match[2])
+    if signer is None:
+        return {"status": "done", "message": f"{mind['name']} no longer signs with your wallet."}
+    return {"status": "done", "detail": {"mind": mind["id"], "swarm": swarm},
+            "message": f"{mind['name']} can sign with your signer in its swarm, within the fee allowance you set."}
+
+
 @_off_loop
 def act(ctx, action, items, params):
     actor = getattr(ctx, "actor", None)
     swarm = getattr(ctx, "swarm_id", None)
-    operator = _operator(actor, "person")
-    principal = _member(actor, swarm)
-    if getattr(ctx, "read_only", False) or not (operator or principal):
-        return {"status": "refused", "message": "Sign in to manage your wallet."}
+    if OWNER_ONLY:
+        owner = _owner(ctx, actor)
+        if getattr(ctx, "read_only", False) or owner is None:
+            return {"status": "refused", "message": PRIVATE + " Open it from your own Apps to manage it."}
+        operator = True  # the owner keeps their own wallet: upstream's keeper paths, in their own vault only
+        principal = None
+    else:
+        owner = None
+        operator = _operator(actor, "person")
+        principal = _member(actor, swarm)
+        if getattr(ctx, "read_only", False) or not (operator or principal):
+            return {"status": "refused", "message": "Sign in to manage your wallet."}
+    if action == "chain-tools" and not owner:
+        return {"status": "refused", "message": "Chain tools switches are in your own private wallet."}
+    if action == "chain-tools" and not items:
+        mind, on = params.get("mind"), params.get("on")
+        if set(params) - {"base_revision", "mind", "on"} or not isinstance(mind, str) or type(on) is not bool:
+            return {"status": "refused", "message": "Choose one of your minds and on or off."}
+        minds = _chain_minds(ctx)
+        if minds is None:
+            return {"status": "refused", "message": "This hive has no per-mind Chain tools switch."}
+        if not any(m["id"] == mind for m in minds):
+            return {"status": "refused", "message": "Choose one of your own minds."}
+        try:
+            restart = ctx.set_chain_tools(mind, on).get("restart") or []
+        except Exception as exc:  # noqa: BLE001  (the hive's own refusal, in its words)
+            return {"status": "refused", "message": getattr(exc, "detail", None) or str(exc) or "The hive refused."}
+        name = next(m["name"] for m in minds if m["id"] == mind)
+        return {"status": "done", "detail": {"mind": mind, "on": on, "restart": restart},
+                "message": f"Chain tools {'on' if on else 'off'} for {name}"
+                           + (". They load at its next start." if restart else ".")}
+    if action == "assign-mind" and not owner:
+        return {"status": "refused", "message": "Mind assignments are in your own private wallet."}
+    if action == "assign" and OWNER_ONLY:
+        return {"status": "refused", "message": "Assign your signers to your minds from your own wallet's Assignments."}
     if action == "assign" and not operator and not _owns_swarm(ctx, principal):
         return {"status": "refused", "message": "Open a swarm you own to assign your signer to a mind."}
     revision = params.get("base_revision")
@@ -229,7 +434,7 @@ def act(ctx, action, items, params):
     name = params.get("name", "")
     detail = {}
     try:
-        wallet = Wallet.from_env(principal=principal)
+        wallet = _personal_wallet(owner) if OWNER_ONLY else Wallet.from_env(principal=principal)
         if action == "request-faucet" and not items:
             if set(params) != {"base_revision", "profile", "signer"}:
                 raise WalletError("Choose a saved signer and testnet network.")
@@ -247,7 +452,8 @@ def act(ctx, action, items, params):
                 raise WalletError("Choose a saved network.")
             selected = resolve_network(profiles, profile)
             deploy_id = request_faucet(selected, key, principal=principal, login=wallet.faucet_login(profile, selected),
-                                       personal_url=profile.startswith(PERSONAL_PREFIX))
+                                       # an owner-only wallet's every faucet URL is person-supplied: pin it public
+                                       personal_url=OWNER_ONLY or profile.startswith(PERSONAL_PREFIX))
             return {"status": "done", "detail": {"deploy_id": deploy_id}}
         if action in ("save-network", "remove-network") and not items:
             if not match[2]:
@@ -267,8 +473,14 @@ def act(ctx, action, items, params):
                 return {"status": "done", "message": "Network removed."}
             profile = params.get("profile") or ""
             options = _faucet_options(fields, params["base_revision"], profile)
+            if OWNER_ONLY:
+                # The owner keeps their vault through the keeper paths, but every URL here is person-supplied and the
+                # host contacts it: allow only the local shard preset, the ASI public testnet or the hive's own connection.
+                check_personal_connection(NetworkProfile.parse(fields), {HOST: NetworkProfile.host()})
             key = wallet.save_network(profile or None, fields, revision=match[2], **options)
             return {"status": "done", "detail": {"profile": key}, "message": "Network saved."}
+        if action == "assign-mind" and not items:
+            return _assign_mind(ctx, wallet, params, revision, match)
         if action == "assign" and not items:
             if not swarm or ctx.actor.get("swarm_id") != swarm or not match[3]:
                 raise WalletError("Open the wallet in the swarm you want to configure.")

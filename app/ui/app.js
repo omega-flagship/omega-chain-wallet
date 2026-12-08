@@ -23,6 +23,7 @@ let editingProfile = null;
 const sfiObserver = 'http://3.68.98.65:83';
 const networkFields = ['name', 'chain', 'shard', 'observer', 'validator'];
 let assignmentSigners = new Map();
+let mindSigners = new Map();   // the owner's own signers, for the mind-assignment table
 let assignmentLoad = 0;
 // Each host context owns its requests, editor and encryption recipient.
 let contextVersion = 0;
@@ -130,7 +131,7 @@ function networkName(key) {
 }
 
 function signerName(key) {
-  return assignmentSigners.get(key) || assignments?.signer_names?.[key] || '';
+  return assignmentSigners.get(key) || mindSigners.get(key) || assignments?.signer_names?.[key] || mindAssignments?.signer_names?.[key] || '';
 }
 
 function shortKey(key) {
@@ -296,11 +297,152 @@ async function renderAssignmentChoices(count = signerCount, pages = Number(el('p
   }
 }
 
+// Owner mode: one of your signers to one of your own minds, with a fee allowance.
+let mindAssignments = null;
+let editingOwnMind = null;
+
+function toUnits(text, decimals) {
+  const match = /^\s*([0-9]{1,12})(?:\.([0-9]*))?\s*$/.exec(text || '');
+  if (!match || (match[2] || '').length > decimals) return null;
+  const units = BigInt(match[1] + (match[2] || '').padEnd(decimals, '0'));
+  return units > 0n ? units.toString() : null;
+}
+
+function fromUnits(units, decimals) {
+  const digits = String(units).padStart(decimals + 1, '0');
+  const whole = digits.slice(0, -decimals);
+  const fraction = digits.slice(-decimals).replace(/0+$/, '');
+  return fraction ? whole + '.' + fraction : whole;
+}
+
+function renderMindAssignments(wallet, items) {
+  mindAssignments = wallet.mind_assignments || null;
+  el('mind-assignments').hidden = !mindAssignments;
+  if (!mindAssignments) {
+    closeMindAssignment();
+    return;
+  }
+  mindSigners = new Map(items.filter(i => i.kind === 'public-key').map(i => [i.public_key, i.name]));
+  const decimals = mindAssignments.fee_decimals;
+  const minds = mindAssignments.minds;
+  el('mind-empty').hidden = minds.length > 0;
+  el('mind-table').hidden = minds.length === 0;
+  el('mind-rows').replaceChildren(...minds.map(mind => {
+    const row = document.createElement('tr');
+    const subject = document.createElement('th');
+    subject.scope = 'row';
+    subject.dir = 'auto';
+    subject.textContent = mind.name;
+    const swarm = document.createElement('small');
+    swarm.textContent = mind.swarm_id ? 'Swarm · ' + mind.swarm_id : 'Not in a swarm';
+    subject.append(swarm);
+    const signer = document.createElement('td');
+    const allowance = document.createElement('td');
+    if (mind.signer) {
+      signer.textContent = signerName(mind.signer) || 'Unnamed signer';
+      const key = document.createElement('small');
+      key.textContent = shortKey(mind.signer) + ' · ' + networkName(mind.network);
+      key.title = mind.signer;
+      signer.append(key);
+      allowance.textContent = fromUnits(mind.spent, decimals) + ' of ' + fromUnits(mind.fee_cap, decimals) + ' ASI';
+      const note = document.createElement('small');
+      note.textContent = 'spent on fees';
+      allowance.append(note);
+    } else {
+      signer.textContent = 'Not assigned';
+      allowance.textContent = '—';
+    }
+    const action = document.createElement('td');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'mind-row-' + mind.id;
+    button.textContent = mind.signer ? 'Change' : 'Assign';
+    button.setAttribute('aria-label', button.textContent + ' signer for ' + mind.name);
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.disabled = busy || !mind.swarm_id;
+    button.onclick = () => openMindAssignment(mind.id);
+    action.append(button);
+    row.append(subject, signer, allowance, action);
+    return row;
+  }));
+  if (editingOwnMind && !minds.some(m => m.id === editingOwnMind)) closeMindAssignment();
+  el('mind-pages').hidden = wallet.pages <= 1;
+  el('mind-pages').textContent = 'Showing signers from page ' + wallet.page + ' of ' + wallet.pages +
+    '. To choose another page, cancel and open the Signers tab.';
+}
+
+function openMindAssignment(id) {
+  const mind = mindAssignments?.minds.find(m => m.id === id);
+  if (busy || !mind || !mind.swarm_id) return;
+  editingOwnMind = id;
+  el('mind-title').textContent = (mind.signer ? 'Change signer for ' : 'Assign a signer to ') + mind.name;
+  el('mind-scope').textContent = 'Signs only in swarm ' + mind.swarm_id + ', and only while you own it.';
+  const select = el('mind-signer');
+  const choose = new Option('Choose one of your signers', '');
+  choose.disabled = true;
+  select.replaceChildren(choose);
+  const keys = new Set(mindSigners.keys());
+  if (mind.signer) keys.add(mind.signer);
+  for (const key of keys) {
+    const option = new Option(signerLabel(key), key);
+    option.title = key;
+    select.add(option);
+  }
+  select.value = mind.signer || '';
+  const network = el('mind-network');
+  network.replaceChildren(new Option('Wallet default · ' + networkName(), ''));
+  for (const profile of networks) if (profile.id !== 'host') network.add(new Option(networkName(profile.id), profile.id));
+  network.value = mind.network || '';
+  el('mind-cap').value = mind.fee_cap ? fromUnits(mind.fee_cap, mindAssignments.fee_decimals) : '1';
+  el('mind-remove').hidden = !mind.signer;
+  el('mind-feedback').textContent = '';
+  el('mind-notice').textContent = '';
+  el('mind-dialog').showModal();
+  select.focus();
+}
+
+function closeMindAssignment() {
+  const dialog = el('mind-dialog');
+  if (!dialog.open) return;
+  const returnTo = el('mind-row-' + editingOwnMind) || el('tab-assignments');
+  editingOwnMind = null;
+  dialog.close();
+  returnTo.focus({preventScroll: true});
+}
+
+async function saveMindAssignment(remove) {
+  if (busy || !mindAssignments || !revision || !editingOwnMind) return;
+  const mind = editingOwnMind;
+  const params = {mind, signer: '', network: ''};
+  if (!remove) {
+    params.signer = el('mind-signer').value;
+    params.network = el('mind-network').value;
+    params.fee_cap = toUnits(el('mind-cap').value, mindAssignments.fee_decimals);
+    if (!params.signer) { el('mind-feedback').textContent = 'Choose one of your signers.'; return; }
+    if (!params.fee_cap) { el('mind-feedback').textContent = 'Enter a fee allowance above zero, in ASI.'; return; }
+  }
+  const version = contextVersion;
+  setBusy(true);
+  try {
+    const result = await request('act', {action: 'assign-mind', items: [], params, base_revision: revision});
+    if (version !== contextVersion) return;
+    if (result?.status !== 'done') throw new Error(result?.message || 'The host could not save the assignment.');
+    closeMindAssignment();
+    await load('page-' + page);
+    if (version === contextVersion) el('mind-notice').textContent = result.message || 'Saved.';
+  } catch (error) {
+    if (version === contextVersion) el('mind-feedback').textContent = error.message;
+  } finally {
+    if (version === contextVersion) setBusy(false);
+  }
+}
+
 function renderAssignments(wallet, items) {
+  renderMindAssignments(wallet, items);
   if (assignments?.swarm !== wallet.assignments?.swarm) closeAssignment();
   assignments = wallet.assignments;
   el('assignments').hidden = !assignments;
-  el('assignment-access').hidden = Boolean(assignments);
+  el('assignment-access').hidden = Boolean(assignments) || Boolean(mindAssignments);
   el('assignment-access').textContent = wallet.personal_wallet
     ? 'Open a swarm you own to assign your signer to a mind.'
     : 'Open the wallet in a swarm to view its assignments.';
@@ -311,6 +453,59 @@ function renderAssignments(wallet, items) {
   if (editingMind !== null) {
     if (editingMind && !assignments.minds.some(m => m.id === editingMind)) closeAssignment();
     else renderAssignmentChoices(wallet.count, wallet.pages);
+  }
+}
+
+let chainMinds = null;
+function renderChainTools(minds) {
+  chainMinds = Array.isArray(minds) ? minds : null;
+  el('tab-tools').hidden = !chainMinds;
+  el('tools-empty').hidden = !chainMinds || chainMinds.length > 0;
+  el('tools-table').hidden = !chainMinds || chainMinds.length === 0;
+  el('tools-rows').replaceChildren(...(chainMinds || []).map(mind => {
+    const row = document.createElement('tr');
+    const name = document.createElement('th');
+    name.scope = 'row';
+    name.textContent = mind.name;
+    name.dir = 'auto';
+    // one switch per mind: the state and the control are the same thing
+    const cell = document.createElement('td');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'switch';
+    button.id = 'tools-toggle-' + mind.id;
+    button.setAttribute('role', 'switch');
+    button.setAttribute('aria-checked', mind.on ? 'true' : 'false');
+    button.setAttribute('aria-label', 'Chain tools for ' + mind.name);
+    const track = document.createElement('span');
+    track.className = 'switch-track';
+    track.setAttribute('aria-hidden', 'true');
+    const word = document.createElement('span');
+    word.className = 'switch-word';
+    word.textContent = mind.on ? 'On' : 'Off';
+    button.append(word, track);
+    button.onclick = () => toggleChainTools(mind);
+    cell.append(button);
+    row.append(name, cell);
+    return row;
+  }));
+}
+
+async function toggleChainTools(mind) {
+  if (busy || !revision) return;
+  const version = contextVersion;
+  el('tools-notice').textContent = '';
+  setBusy(true);
+  try {
+    const result = await request('act', {action: 'chain-tools', items: [], params: {mind: mind.id, on: !mind.on}, base_revision: revision});
+    if (version !== contextVersion) return;
+    if (result?.status !== 'done') throw new Error(result?.message || 'The host could not change Chain tools.');
+    await load('page-' + page);
+    if (version === contextVersion) el('tools-notice').textContent = result.message || 'Saved.';
+  } catch (error) {
+    if (version === contextVersion) el('tools-notice').textContent = error.message;
+  } finally {
+    if (version === contextVersion) setBusy(false);
   }
 }
 
@@ -703,6 +898,7 @@ function render(graph) {
   renderNetworks(wallet.networks);
   renderBalanceNetworks();
   renderAssignments(wallet, items);
+  renderChainTools(wallet.chain_tools);
   el('load-status').textContent = '';
   const signers = items.filter(item => item.kind === 'public-key' && /^04[0-9a-f]{128}$/.test(item.public_key));
   el('keys').replaceChildren(...signers.map(signerRow));
@@ -718,6 +914,10 @@ function render(graph) {
 
 function clearView() {
   closeAssignment();
+  closeMindAssignment();
+  mindAssignments = null;
+  el('mind-assignments').hidden = true;
+  el('mind-rows').replaceChildren();
   assignments = null;
   assignmentSigners.clear();
   el('assignments').hidden = true;
@@ -736,6 +936,7 @@ function clearView() {
   el('assignment-signer').replaceChildren();
   el('assignment-rows').replaceChildren();
   el('assignment-swarm').textContent = '';
+  renderChainTools(null);
   clearAssignmentMessages();
   el('keys').replaceChildren();
   el('signer-table').hidden = true;
@@ -915,9 +1116,28 @@ async function saveSigner() {
   }
 }
 
+// The Hive's look, from the bridge's context message (omegahive.app-context): the chrome tokens become this page's
+// colours and its light or dark scheme, so the wallet sits in the person's look instead of a fixed dark one. Values
+// are already checked by the host (safeToken); anything missing keeps the built-in palette.
+const CHROME_VARS = {surface: ['--canvas', '--well'], raised: ['--panel', '--raised', '--chip'], ink: ['--ink'],
+  ink2: ['--secondary'], ink3: ['--muted'], line: ['--line', '--faint-line'], edge: ['--control'],
+  accent: ['--accent', '--accent-edge'], onAccent: ['--on-accent'], danger: ['--error'], font: ['--font']};
+function applyLook(chrome) {
+  if (!chrome || typeof chrome !== 'object') return;
+  const root = document.documentElement;
+  for (const [key, vars] of Object.entries(CHROME_VARS)) {
+    const value = chrome[key];
+    if (typeof value === 'string' && value && value.length <= 160 && !/url\(|[\\<>{};@]/i.test(value)) for (const v of vars) root.style.setProperty(v, value);
+  }
+  const scheme = chrome.scheme === 'light' ? 'light' : 'dark';
+  root.dataset.scheme = scheme;
+  root.style.colorScheme = scheme;
+}
+
 window.addEventListener('message', event => {
   const msg = event.data;
   if (!channel || event.source !== parent || event.origin !== origin || msg?.channel !== channel) return;
+  if (msg.type === 'context') { applyLook(msg.chrome); return; }
   if (msg.type === 'app-context') {
     contextVersion++;
     for (const call of pending.values()) {
@@ -961,7 +1181,7 @@ function selectTab(tab) {
     el(item.getAttribute('aria-controls')).hidden = !active;
   }
   el('page-title').textContent = {
-    'tab-signers': 'Signing keys', 'tab-networks': 'ASI:chain networks', 'tab-balances': 'Native Balances', 'tab-assignments': 'Wallet assignments',
+    'tab-signers': 'Signing keys', 'tab-networks': 'ASI:chain networks', 'tab-balances': 'Native balances', 'tab-assignments': 'Wallet assignments', 'tab-tools': 'Chain tools for your minds',
   }[tab.id];
   el('algorithm').hidden = tab.id !== 'tab-signers';
   const refreshLabel = tab.id === 'tab-balances' ? 'Refresh network list' : 'Refresh wallet';
@@ -1045,6 +1265,13 @@ el('assignment-signer').onchange = el('assignment-network').onchange = () => {
   el('assignment-save').disabled = busy || !assignmentChanged();
 };
 el('assignment-save').onclick = saveAssignment;
+el('mind-save').onclick = () => saveMindAssignment(false);
+el('mind-remove').onclick = () => saveMindAssignment(true);
+el('mind-cancel').onclick = closeMindAssignment;
+el('mind-dialog').oncancel = event => {
+  event.preventDefault();
+  if (!busy) closeMindAssignment();
+};
 el('cancel').onclick = closeEditor;
 el('editor').onkeydown = event => {
   if (busy || event.isComposing || event.keyCode === 229) return;

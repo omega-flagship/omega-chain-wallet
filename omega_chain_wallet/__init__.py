@@ -58,6 +58,9 @@ class SwarmSigners:
     minds: dict[str, str]
     network: str | None = None
     mind_networks: dict[str, str] = field(default_factory=dict)
+    # Owner-mode pointers (read-only, never written back or counted in the revision): the public key a swarm
+    # owner assigned to one of their minds from their own private wallet. Signing re-checks the owner's vault.
+    delegated: dict[str, str] = field(default_factory=dict, compare=False)
 
     @property
     def revision(self):
@@ -68,7 +71,12 @@ class SwarmSigners:
 
     def selected(self, mind=None):
         """Return a signing key or None for the app fallback. An explicit opt-out refuses signing."""
-        choice = self.minds.get(mind, self.default)
+        if mind in self.minds:
+            choice = self.minds[mind]
+        elif mind is not None and mind in self.delegated:
+            choice = self.delegated[mind]
+        else:
+            choice = self.default
         if choice == NO_ASSIGNMENT:
             raise WalletError("Signing is disabled by the No assignment setting.")
         return choice
@@ -121,12 +129,189 @@ _assigned_signer = ContextVar("omega_chain_wallet_assigned_signer", default=None
 
 
 @contextmanager
-def _signing_assignment(public):
+def _signing_assignment(public, grant=None):
     token = _assigned_signer.set(public)
+    granted = _signing_grant.set(grant)
     try:
         yield
     finally:
+        _signing_grant.reset(granted)
         _assigned_signer.reset(token)
+
+
+# Owner mode. A person's own wallet lives at people/<person_folder(principal)>/ beside the shared
+# vault. From it the owner may assign one of their signers to one of their minds, keyed by the swarm that mind is in.
+# When a mind signs through an app, the shared wallet resolves only the vault of the acting swarm's owner (from the
+# host's swarm row), only an entry naming exactly this swarm and mind, and signs only within that resolution.
+_signing_grant = ContextVar("omega_chain_wallet_signing_grant", default=None)
+_PERSON_DOMAIN = "omega-chain-wallet/person/"
+_PERSON = re.compile(r"user:[A-Za-z0-9_.@-]{1,128}")
+_DELEGATIONS = "delegations.json"
+_DELEGATION_SPEND = "delegation-spend.json"
+_GENERATION = re.compile(r"[0-9a-f]{32}")
+# The largest fee allowance an owner can set, in the chain's smallest native unit (phlo price units).
+FEE_CAP_MAX = 10 ** 18
+
+
+def person_folder(principal):
+    """The folder of a person's own wallet: a hash, so a listing names nobody."""
+    if not isinstance(principal, str) or not _PERSON.fullmatch(principal) or principal == "user:operator":
+        raise WalletError("Expected a signed-in person.")
+    return hashlib.sha256((_PERSON_DOMAIN + principal).encode()).hexdigest()[:32]
+
+
+def _pointer_file(swarm):
+    return "delegated-" + hashlib.sha256(_scope_id(swarm).encode("ascii")).hexdigest() + ".json"
+
+
+def _read_pointer(vault, swarm):
+    """Public pointers in the shared vault: {mind: public key} for one swarm. Hints for readers without a context."""
+    try:
+        raw = _read(vault, _pointer_file(swarm), _ASSIGNMENT_LIMIT, exact=False)
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw)
+        if set(data) != {"swarm", "minds"} or data["swarm"] != swarm or not isinstance(data["minds"], dict):
+            raise ValueError
+        return {_scope_id(m): _public_bytes(k).hex() for m, k in data["minds"].items()}
+    except (TypeError, ValueError, UnicodeError, WalletError):
+        raise WalletError("Could not read the wallet assignments for this swarm.") from None
+
+
+def _read_delegations(vault):
+    """The owner's own mind assignments: {swarm: {mind: {signer, network, fee_cap}}}."""
+    try:
+        raw = _read(vault, _DELEGATIONS, _ASSIGNMENT_LIMIT, exact=False)
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw)
+        if set(data) != {"swarms"} or not isinstance(data["swarms"], dict):
+            raise ValueError
+        record = {}
+        for swarm, minds in data["swarms"].items():
+            if not isinstance(minds, dict) or not minds:
+                raise ValueError
+            record[_scope_id(swarm)] = rows = {}
+            for mind, entry in minds.items():
+                if not isinstance(entry, dict) or set(entry) != {"signer", "network", "fee_cap", "generation"}:
+                    raise ValueError
+                cap = entry["fee_cap"]
+                if type(cap) is not int or not 0 < cap <= FEE_CAP_MAX or not _GENERATION.fullmatch(entry["generation"]):
+                    raise ValueError
+                rows[_scope_id(mind)] = {"signer": _public_bytes(entry["signer"]).hex(), "fee_cap": cap,
+                                         "network": None if entry["network"] is None else profile_id(entry["network"]),
+                                         "generation": entry["generation"]}
+    except (TypeError, ValueError, UnicodeError, WalletError):
+        raise WalletError("Could not read your mind assignments.") from None
+    return record
+
+
+def _read_spend(vault):
+    """Fees charged per assignment generation: {swarm: {mind: {generation, spent}}}."""
+    try:
+        raw = _read(vault, _DELEGATION_SPEND, _ASSIGNMENT_LIMIT, exact=False)
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError
+        spend = {}
+        for swarm, minds in data.items():
+            spend[_scope_id(swarm)] = rows = {}
+            for mind, entry in minds.items():
+                if (set(entry) != {"generation", "spent"} or type(entry["spent"]) is not int or entry["spent"] < 0
+                        or not _GENERATION.fullmatch(entry["generation"])):
+                    raise ValueError
+                rows[_scope_id(mind)] = {"generation": entry["generation"], "spent": entry["spent"]}
+    except (TypeError, ValueError, UnicodeError, AttributeError, WalletError):
+        raise WalletError("Could not read the fees charged to your mind assignments.") from None
+    return spend
+
+
+def _write_record(vault, filename, data):
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if len(raw) > _ASSIGNMENT_LIMIT:
+        raise WalletError("Your mind assignments are full.")
+    _publish(vault, filename, raw, replace=True)
+
+
+def _spent(spend, swarm, mind, generation):
+    """Fees counted for one assignment generation. A new generation (any save or remove) starts at zero."""
+    entry = spend.get(swarm, {}).get(mind)
+    return entry["spent"] if entry and entry["generation"] == generation else 0
+
+
+def _effective_network(vault, entry):
+    """The connection an assignment signs on, read from its owner's wallet now."""
+    if entry["network"] is None:
+        return _saved_default_network(vault, connection_only=True)
+    return resolve_network(_networks(vault, None), entry["network"])
+
+
+def _network_binding(network, profile):
+    """Revision of an assignment's effective network: its id and the connection fields it resolves to."""
+    fields = None if profile is None else [profile.chain, profile.shard, profile.observer, profile.validator]
+    return wallet_revision([network, fields])
+
+
+@dataclass(frozen=True)
+class _Grant:
+    """One owner-made assignment resolved for one signing action. Never handed to apps."""
+    wallet: "Wallet"
+    swarm: str
+    mind: str
+    public: str
+    profile: object
+    fee_cap: int
+    generation: str        # immutable per save: any save or remove of this mind's assignment makes a new one
+    network_binding: str   # the effective network revision when the action resolved
+
+    def _entry(self, vault):
+        """Recheck under the caller's lock: the same assignment generation, signer, allowance and effective network."""
+        entry = _read_delegations(vault).get(self.swarm, {}).get(self.mind)
+        if (entry is None or entry["generation"] != self.generation or entry["signer"] != self.public
+                or entry["fee_cap"] != self.fee_cap):
+            raise WalletError("The owner changed this mind's wallet assignment. Try again.")
+        try:
+            current = _network_binding(entry["network"], _effective_network(vault, entry))
+        except WalletError:
+            current = None
+        if current != self.network_binding:
+            raise WalletError("The owner changed this mind's wallet network. Try again.")
+        return entry
+
+    def check_allowance(self):
+        with _directory(self.wallet.vault) as vault:
+            _lock(vault, fcntl.LOCK_SH, bounded=True)
+            self._entry(vault)
+            if _spent(_read_spend(vault), self.swarm, self.mind, self.generation) >= self.fee_cap:
+                raise WalletError("This mind has used the fee allowance its owner set. The owner can raise it in "
+                                  "ASI:chain Wallet.")
+
+    def charge(self, signed):
+        """Count the deploy's maximum fee (phloLimit x phloPrice) against the allowance, or refuse it unsigned-for:
+        the caller gets no signed deploy back, so nothing reaches the chain."""
+        try:
+            data = signed["data"]
+            fee = int(data["phloLimit"]) * int(data["phloPrice"])
+            deployer = signed["deployer"].lower()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise WalletError("The signed deploy has no readable fee.") from None
+        if fee < 0 or deployer != self.public:
+            raise WalletError("The signed deploy differs from this mind's assignment.")
+        with _directory(self.wallet.vault) as vault:
+            _lock(vault, fcntl.LOCK_EX, bounded=True)
+            self._entry(vault)
+            spend = _read_spend(vault)
+            spent = _spent(spend, self.swarm, self.mind, self.generation)
+            if spent + fee > self.fee_cap:
+                raise WalletError("This deploy would pass the fee allowance its owner set for this mind. The owner "
+                                  "can raise it in ASI:chain Wallet.")
+            spend.setdefault(self.swarm, {})[self.mind] = {"generation": self.generation, "spent": spent + fee}
+            _write_record(vault, _DELEGATION_SPEND, spend)
 
 
 DOMAIN = b"omega-chain-wallet/v1/"
@@ -331,6 +516,18 @@ class Wallet:
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
         return cls(os.environ.get("OMEGA_CHAIN_WALLET_DIR") or data / "omega-chain-wallet",
                    os.environ.get("OMEGA_CHAIN_WALLET_CONFIG_DIR") or config / "omega-chain-wallet", principal=principal)
+
+    @classmethod
+    def for_person(cls, principal, *, base=None, create=False):
+        """A person's own wallet beside the shared vault (owner mode). With create, the shared roots and their
+        people/ folders are made owner-only first, so no listing of them is readable by other accounts."""
+        base = base or cls.from_env()
+        folder = person_folder(principal)
+        if create:
+            for root in (base.vault, base.config):
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (root / "people").mkdir(mode=0o700, exist_ok=True)
+        return cls(base.vault / "people" / folder, base.config / "people" / folder)
 
     def initialize(self):
         with _directory(self.vault, create=True) as vault:
@@ -642,9 +839,121 @@ class Wallet:
         try:
             with _directory(self.vault) as vault:
                 _lock(vault, fcntl.LOCK_SH, bounded=True)
-                return _assignments(vault, swarm)
+                settings = _assignments(vault, swarm)
+                settings.delegated = _read_pointer(vault, swarm)
+                return settings
         except FileNotFoundError:
             return SwarmSigners(swarm, None, {})
+
+    # ---- owner mode: a person's own wallet assigns its signers to the person's own minds ----------------------
+
+    def delegations(self):
+        """This person wallet's mind assignments, the fees charged to them, and the record's revision."""
+        try:
+            with _directory(self.vault) as vault:
+                _lock(vault, fcntl.LOCK_SH, bounded=True)
+                record = _read_delegations(vault)
+                return record, _read_spend(vault), wallet_revision(record)
+        except FileNotFoundError:
+            return {}, {}, wallet_revision({})
+
+    def delegate(self, swarm, mind, public, *, revision, shared, network=None, fee_cap=None, catalog_revision=None,
+                 networks_revision=None):
+        """Assign one of this wallet's signers to the owner's mind in the swarm it is in (public None removes it),
+        with a fee allowance in the chain's smallest unit. The caller has checked that the mind is the owner's.
+        Saving resets the fees counted for that mind. `shared` is the shared wallet that keeps public pointers."""
+        if self.owner is not None or shared.owner is not None or shared.vault == self.vault:
+            raise WalletError("Mind assignments are kept in a person's own wallet.")
+        _scope_id(swarm)
+        _scope_id(mind)
+        if public is not None:
+            public = _public_bytes(public).hex()
+            if type(fee_cap) is not int or not 0 < fee_cap <= FEE_CAP_MAX:
+                raise WalletError("Set a fee allowance for this mind.")
+            if network is not None:
+                network = profile_id(network)
+        try:
+            previous = self._delegate(swarm, mind, public, revision, network, fee_cap, catalog_revision,
+                                      networks_revision)
+        except FileNotFoundError:
+            raise WalletError("Add a signer before assigning one to a mind.") from None
+        # Outside the person lock (signing reads shared then person): public pointers for app reads only.
+        for s in previous:
+            if s != swarm or public is None:
+                shared._point(s, mind, None)
+        if public is not None:
+            shared._point(swarm, mind, public)
+
+    def _delegate(self, swarm, mind, public, revision, network, fee_cap, catalog_revision, networks_revision):
+        with _directory(self.vault) as vault:
+            _lock(vault, fcntl.LOCK_EX, bounded=True)
+            record = _read_delegations(vault)
+            if revision != wallet_revision(record):
+                raise WalletChanged("Your mind assignments changed. Refresh and try again.")
+            if catalog_revision is not None and self._catalog(vault)[2] != catalog_revision:
+                raise WalletChanged("The signer list changed. Refresh and try again.")
+            if public is not None:
+                if not _exists(vault, public + ".owk") or _key_owner(vault, public) is not None:
+                    raise WalletError("The selected signer is absent from the wallet.")
+                profiles = _networks(vault, None)
+                if networks_revision is not None and networks_revision != network_revision(profiles):
+                    raise WalletChanged("Networks changed. Refresh and try again.")
+                if network is not None:
+                    resolve_network(profiles, network)
+            # A mind is in one swarm: its assignment follows it, and only one entry ever names it.
+            previous = sorted(s for s, minds in record.items() if mind in minds)
+            for s in previous:
+                del record[s][mind]
+            if public is not None:
+                record.setdefault(swarm, {})[mind] = {"signer": public, "network": network, "fee_cap": fee_cap,
+                                                      "generation": secrets.token_hex(16)}
+            record = {s: minds for s, minds in record.items() if minds}
+            spend = _read_spend(vault)
+            for s in spend:
+                spend[s].pop(mind, None)
+            spend = {s: minds for s, minds in spend.items() if minds}
+            _write_record(vault, _DELEGATIONS, {"swarms": record})
+            _write_record(vault, _DELEGATION_SPEND, spend)
+        return previous
+
+    def _point(self, swarm, mind, public):
+        with _directory(self.vault, create=True) as vault:
+            _lock(vault, fcntl.LOCK_EX, bounded=True)
+            minds = _read_pointer(vault, swarm)
+            if public is None:
+                if minds.pop(mind, None) is None:
+                    return
+            else:
+                minds[mind] = public
+            if minds:
+                _write_record(vault, _pointer_file(swarm), {"swarm": swarm, "minds": minds})
+            elif _exists(vault, _pointer_file(swarm)):
+                os.unlink(_pointer_file(swarm), dir_fd=vault)
+                os.fsync(vault)
+
+    def _person_grant(self, ctx, swarm, mind):
+        """The assignment the acting swarm's owner made, in their own wallet, for exactly this mind, or None."""
+        if self.owner is not None:
+            return None
+        row = getattr(ctx, "swarm", None)
+        owner = row.get("owner") if isinstance(row, dict) else None
+        if (not isinstance(owner, str) or not _PERSON.fullmatch(owner) or owner == "user:operator"
+                or row.get("id") != swarm):
+            return None
+        person = Wallet.for_person(owner, base=self)
+        try:
+            with _directory(person.vault) as vault:
+                _lock(vault, fcntl.LOCK_SH, bounded=True)
+                entry = _read_delegations(vault).get(swarm, {}).get(mind)
+                if entry is None:
+                    return None
+                if not _exists(vault, entry["signer"] + ".owk") or _key_owner(vault, entry["signer"]) is not None:
+                    raise WalletError("The signer assigned to this mind is no longer in its owner's wallet.")
+                profile = _effective_network(vault, entry)
+        except FileNotFoundError:
+            return None
+        return _Grant(person, swarm, mind, entry["signer"], profile, entry["fee_cap"], entry["generation"],
+                      _network_binding(entry["network"], profile))
 
     def assign(self, swarm, mind, public, *, revision, catalog_revision=None, network=_KEEP, networks_revision=None):
         """Store a public key, NO_ASSIGNMENT to disable signing, or None to inherit."""
@@ -696,6 +1005,9 @@ class Wallet:
 
     def selection_for_context(self, ctx):
         """Resolve only the actor and swarm supplied by Hive for this host-side action."""
+        return self._selection(ctx)[:2]
+
+    def _selection(self, ctx):
         swarm = _scope_id(getattr(ctx, "swarm_id", None))
         actor = getattr(ctx, "actor", None) or {}
         if getattr(ctx, "read_only", False) or actor.get("swarm_id") != swarm:
@@ -706,10 +1018,18 @@ class Wallet:
             mind = None
         else:
             raise WalletError("Signing requires an authenticated Hive actor.")
+        # Owner mode first, outside the shared lock: only the acting swarm owner's own wallet, only this mind's entry.
+        grant = self._person_grant(ctx, swarm, mind) if mind else None
         try:
             with _directory(self.vault) as vault:
                 _lock(vault, fcntl.LOCK_SH, bounded=True)
                 settings = _assignments(vault, swarm)
+                if grant is not None:
+                    if mind in settings.minds:
+                        raise WalletError("This mind has two wallet assignments. Clear one of them.")
+                    return grant.public, grant.profile, grant
+                if mind and mind not in settings.minds and _read_pointer(vault, swarm).get(mind):
+                    raise WalletError("The signer assigned to this mind can sign only in a swarm its owner owns.")
                 signer = settings.selected(mind)
                 owner = _key_owner(vault, signer) if signer else None
                 if owner is not None:
@@ -718,10 +1038,12 @@ class Wallet:
                         raise WalletError("The personal signer is no longer authorized for this mind's swarm.")
                 network = settings.mind_networks.get(mind, settings.network)
                 if network is None:
-                    return signer, _saved_default_network(vault, connection_only=True)
-                return signer, resolve_network(_networks(vault, owner if network.startswith(PERSONAL_PREFIX) else None), network)
+                    return signer, _saved_default_network(vault, connection_only=True), None
+                return signer, resolve_network(_networks(vault, owner if network.startswith(PERSONAL_PREFIX) else None), network), None
         except FileNotFoundError:
-            return None, None
+            if grant is not None:
+                return grant.public, grant.profile, grant
+            return None, None, None
 
     def signer_for_context(self, ctx):
         return self.selection_for_context(ctx)[0]
@@ -731,6 +1053,11 @@ class Wallet:
         if not isinstance(digest, bytes) or len(digest) != 32:
             raise WalletError("Expected a 32-byte deploy digest.")
         public = _public_bytes(public_key)
+        grant = _signing_grant.get()
+        if (grant is not None and self.owner is None and grant.public == public.hex()
+                and grant.wallet.vault != self.vault):
+            # Owner mode: the signer resolved for this action lives in its owner's own wallet.
+            return grant.wallet.sign_digest(public.hex(), digest)
         with _directory(self.vault) as vault:
             owner = _key_owner(vault, public.hex())
             if owner != self.owner and (self.owner is not None or _assigned_signer.get() != public.hex()):
