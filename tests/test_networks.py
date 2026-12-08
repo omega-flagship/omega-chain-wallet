@@ -1,9 +1,11 @@
 import os
 import socket
+import sys
+from dataclasses import replace
 from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -137,6 +139,18 @@ class NetworkTests(unittest.TestCase):
         shared_key = member.save_network(None, personal_shared,
                                          revision=network_revision(member.networks()))
         self.assertEqual(resolve_network(member.networks(), shared_key), NetworkProfile.parse(personal_shared))
+
+    def test_assigned_personal_deploy_requires_pinned_chain_tools(self):
+        profile = replace(NetworkProfile.parse(self.fields | {
+            "observer": "https://observer.example", "validator": "https://validator.example"}),
+                          pin_endpoints=True)
+        wallet = SimpleNamespace(selection_for_context=lambda ctx: (None, profile))
+        old_chain_tools = ModuleType("omega_chain_deploy")
+        old_chain_tools.Deployer = lambda **kwargs: SimpleNamespace()
+        with patch("omega_chain_wallet.deploy.Wallet.from_env", return_value=wallet), \
+                patch.dict(sys.modules, {"omega_chain_deploy": old_chain_tools}):
+            with self.assertRaisesRegex(WalletError, "DNS-pinned chain-tools support"):
+                prepare_assigned_deploy(self.ctx, "Nil")
 
     def test_sfi_profile_saves_and_reopens_for_operator_and_member(self):
         fields = dict(name="SFI testnet", chain="sfi-testnet", shard="root",

@@ -80,13 +80,26 @@ def require_public_endpoint(endpoint):
                       private_message="Personal network endpoints must resolve to public addresses.")
 
 
+def _pinned_destination(url, address):
+    options = {"headers": {"Host": url.netloc.decode("ascii")}}
+    if url.scheme == "https":
+        options["extensions"] = {"sni_hostname": url.host}
+    return url.copy_with(host=str(address)), options
+
+
+def public_endpoint_destination(endpoint):
+    """Pin a public personal RPC endpoint and preserve its original host and TLS SNI."""
+    url = httpx.URL(endpoint)
+    addresses = _public_addresses(url,
+                                  unresolved_message="Could not resolve the network endpoint address.",
+                                  private_message="Personal network endpoints must resolve to public addresses.")
+    return _pinned_destination(url, addresses[0])
+
+
 def public_destination(endpoint):
     """Pin a personal faucet to a public IP and preserve its original host for HTTP and TLS."""
     url = httpx.URL(endpoint)
     addresses = _public_addresses(url,
                                   unresolved_message="Could not resolve the faucet address.",
                                   private_message="Personal faucets must resolve to a public address.")
-    options = {"headers": {"Host": url.netloc.decode("ascii")}}
-    if url.scheme == "https":
-        options["extensions"] = {"sni_hostname": url.host}
-    return url.copy_with(host=str(addresses[0])), options
+    return _pinned_destination(url, addresses[0])

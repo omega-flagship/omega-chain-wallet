@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import socket
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -15,7 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from omega_chain_wallet import Wallet, WalletError, network_revision
 from omega_chain_wallet import balances
 from omega_chain_wallet.faucets import SFI_FAUCET, faucet_endpoint, public_destination
-from omega_chain_wallet.networks import PUBLIC_RPC, SFI_OBSERVER, SFI_VALIDATOR
+from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC, SFI_OBSERVER, SFI_VALIDATOR
 
 ENV = {"TESTNET_FAUCET_URL": "https://faucet.invalid/", "TESTNET_FAUCET_USER": "unit-user",
        "TESTNET_FAUCET_PASS": "unit-pass", "CHAIN_NETWORK_ID": "ASItestnet", "CHAIN_SHARD_ID": "testnet",
@@ -216,6 +217,84 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(str(target), "https://93.184.216.34:8443/path/transfer")
         self.assertEqual(options["headers"]["Host"], "faucet.example:8443")
         self.assertEqual(options["extensions"]["sni_hostname"], "faucet.example")
+
+    def test_personal_observer_reads_pin_the_checked_address(self):
+        profile_key = "personal-" + "1" * 24
+        fields = dict(name="Remote", chain="ASItestnet", shard="testnet",
+                      observer="https://observer.rebind.test:8443",
+                      validator="https://validator.public.test:8444")
+        profile = NetworkProfile.parse(fields)
+        page = SimpleNamespace(entries=[(self.key, "Trader")], number=1, pages=1, count=1)
+        observer_lookups = 0
+
+        def rebind_after_pin(host, port, **kwargs):
+            nonlocal observer_lookups
+            if host == "observer.rebind.test":
+                observer_lookups += 1
+                address = "93.184.216.34" if observer_lookups <= 2 else "127.0.0.1"
+            else:
+                address = "8.8.8.8"
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port))]
+
+        with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=rebind_after_pin):
+            batch = balances.balance_page(page, {profile_key: profile}, profile_key)
+
+        self.assertEqual(batch["rows"][0]["amount"], self.amount)
+        self.assertEqual(observer_lookups, 2)  # A third lookup would have returned loopback.
+        self.assertEqual([req.url.host for req in self.calls], ["93.184.216.34", "93.184.216.34"])
+        self.assertTrue(all(req.headers["Host"] == "observer.rebind.test:8443" for req in self.calls))
+        self.assertTrue(all(req.extensions["sni_hostname"] == "observer.rebind.test" for req in self.calls))
+
+    def test_personal_observer_rejects_rebinding_to_loopback_before_request(self):
+        profile_key = "personal-" + "2" * 24
+        fields = dict(name="Remote", chain="ASItestnet", shard="testnet",
+                      observer="https://observer.rebind.test:8443",
+                      validator="https://validator.public.test:8444")
+        profile = NetworkProfile.parse(fields)
+        page = SimpleNamespace(entries=[(self.key, "Trader")], number=1, pages=1, count=1)
+        observer_lookups = 0
+
+        def rebind_after_check(host, port, **kwargs):
+            nonlocal observer_lookups
+            if host == "observer.rebind.test":
+                observer_lookups += 1
+                address = "93.184.216.34" if observer_lookups == 1 else "127.0.0.1"
+            else:
+                address = "8.8.8.8"
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port))]
+
+        with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=rebind_after_check):
+            batch = balances.balance_page(page, {profile_key: profile}, profile_key)
+
+        self.assertIn("must resolve to public addresses", batch["rows"][0]["error"])
+        self.assertEqual(observer_lookups, 2)
+        self.assertFalse(self.calls)
+
+    def test_personal_faucet_status_uses_pinned_observer(self):
+        fields = dict(name="Remote", chain="ASItestnet", shard="testnet",
+                      observer="https://observer.rebind.test:8443",
+                      validator="https://validator.public.test:8444")
+        profile = replace(NetworkProfile.parse(fields), faucet_url="https://faucet.invalid/api/transfer",
+                          pin_endpoints=True)
+        lookups = 0
+
+        def rebind_after_pin(host, port, **kwargs):
+            nonlocal lookups
+            if host == "observer.rebind.test":
+                lookups += 1
+                address = "93.184.216.34" if lookups == 1 else "127.0.0.1"
+            else:
+                address = "8.8.8.8"
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port))]
+
+        with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=rebind_after_pin):
+            self.assertEqual(balances.request_faucet(profile, self.key), self.transfer_json["deploy_id"])
+
+        self.assertEqual(lookups, 1)  # The follow-up lookup would have returned loopback.
+        self.assertEqual(self.calls[0].url.host, "93.184.216.34")
+        self.assertEqual(self.calls[0].headers["Host"], "observer.rebind.test:8443")
+        self.assertEqual(self.calls[0].extensions["sni_hostname"], "observer.rebind.test")
+        self.assertEqual(self.calls[1].url.host, "faucet.invalid")
 
     def test_shared_login_stays_on_host_when_members_claim(self):
         self.assertEqual(self.save_faucet("https://shared.invalid", login=["shared-user", "shared-pass"])["status"], "done")

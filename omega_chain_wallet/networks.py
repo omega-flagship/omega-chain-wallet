@@ -75,6 +75,7 @@ class NetworkProfile:
     validator: str
     faucet_url: str | None = None  # None inherits the network default, empty disables the faucet.
     faucet_auth: str = field(default="", repr=False)
+    pin_endpoints: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def parse(cls, data):
@@ -153,7 +154,7 @@ def resolve_network(profiles, key):
     if profile is None:
         raise WalletError("Choose a saved network.")
     if key.startswith(PERSONAL_PREFIX):
-        check_personal_connection(profile, profiles)
+        return replace(profile, pin_endpoints=check_personal_connection(profile, profiles))
     return profile
 
 
@@ -162,9 +163,10 @@ def check_personal_connection(profile, profiles):
     pair = (profile.observer, profile.validator)
     for host in ("127.0.0.1", "localhost", "[::1]"):
         if pair == (f"http://{host}:40453", f"http://{host}:40413"):
-            return
+            return False
     if any(pair == (shared.observer, shared.validator)
            for key, shared in profiles.items() if not key.startswith(PERSONAL_PREFIX)):
-        return
+        return False
     require_public_endpoint(profile.observer)
     require_public_endpoint(profile.validator)
+    return True
