@@ -7,6 +7,10 @@ class WalletError(ValueError):
     """A message safe to pass to the caller."""
 
 
+class WalletPartlyChanged(WalletError):
+    """Refused, but part of the request was saved: the caller must refresh before the next edit."""
+
+
 class WalletChanged(WalletError):
     """The caller viewed an older wallet snapshot."""
 

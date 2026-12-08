@@ -16,6 +16,7 @@ from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, n
 from omega_chain_wallet.faucets import basic_login, faucet_endpoint, faucet_uses_https
 from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile, resolve_network
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
+from omega_chain_wallet.validation import WalletPartlyChanged
 
 
 # Only the host process holds the import recipient's private key. Reloading the app rotates it.
@@ -258,7 +259,10 @@ def act(ctx, action, items, params):
                 stale = {}
                 if principal and swarm and ctx.actor.get("swarm_id") == swarm and _owns_swarm(ctx, principal):
                     # The owner can detach references to their own profile from minds no longer in this swarm.
-                    stale = {"swarm": swarm, "visible_minds": [m["id"] for m in ctx.agents()]}
+                    # Hive's member list includes minds hidden from the owner, so a hidden live mind still counts.
+                    members = (getattr(ctx, "swarm", None) or {}).get("member_ids")
+                    if isinstance(members, list):
+                        stale = {"swarm": swarm, "members": members}
                 wallet.remove_network(params.get("profile"), revision=match[2], **stale)
                 return {"status": "done", "message": "Network removed."}
             profile = params.get("profile") or ""
@@ -292,6 +296,9 @@ def act(ctx, action, items, params):
             raise WalletError("Choose a supported action and signer.")
     except WalletChanged as exc:
         return {"status": "stale", "message": str(exc)}
+    except WalletPartlyChanged as exc:
+        # The detach was saved, so the page's assignment revision is outdated: tell the UI to reload.
+        return {"status": "refused", "message": str(exc), "detail": {"refresh": True}}
     except WalletError as exc:
         return {"status": "refused", "message": str(exc)}
     except OSError:
