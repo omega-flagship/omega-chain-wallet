@@ -390,9 +390,8 @@ function renderNetworks(profiles) {
   el('network-count').textContent = String(networks.length);
   el('network-access').hidden = Boolean(profiles);
   el('network-controls').hidden = !profiles;
-  el('network-endpoint-hint').textContent = hostNetwork
-    ? 'Enter the HTTP or HTTPS base URLs for the observer and validator.'
-    : 'Use a preset or an observer and validator pair configured by the Hive operator.';
+  el('network-endpoint-hint').textContent =
+    'Enter HTTP or HTTPS observer and validator URLs. The Hive host connects to these endpoints.';
   const list = el('networks');
   list.replaceChildren();
   for (const profile of networks) {

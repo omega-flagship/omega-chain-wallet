@@ -61,7 +61,7 @@ class NetworkTests(unittest.TestCase):
     def test_endpoint_validation_and_stale_assignment(self):
         for updates in ({"observer": "ftp://example.com"}, {"validator": "http://user@localhost"},
                         {"validator": "http://localhost:436/a/../p"}, {"name": ""},
-                        {"observer": "http://127.0.0.1/?secret=x"}, {"observer": PUBLIC_RPC}):
+                        {"observer": "http://127.0.0.1/?secret=x"}):
             with self.subTest(updates=updates), self.assertRaises(WalletError):
                 self.wallet.save_network(None, self.fields | updates, revision=self.revision())
         key = self.wallet.save_network(None, self.fields, revision=self.revision())
@@ -74,21 +74,19 @@ class NetworkTests(unittest.TestCase):
             self.wallet.remove_network("host", revision=self.revision())
         self.assertIsNone(self.wallet.assignments("alpha").network)
 
-    def test_custom_connection_is_shared_only_after_the_operator_configures_it(self):
+    def test_custom_connection_is_available_to_personal_and_shared_profiles(self):
         fields = self.fields | {"observer": "https://rpc.example.org/alpha/read/api/",
                                 "validator": "https://rpc.example.org/alpha/write/api"}
         member = Wallet.from_env(principal="user:alice")
-        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
-            member.save_network(None, fields, revision=network_revision(member.networks()))
-        shared = self.wallet.save_network(None, fields, revision=self.revision())
         personal = member.save_network(None, fields | {"name": "My network"}, revision=network_revision(member.networks()))
+        shared = self.wallet.save_network(None, fields, revision=self.revision())
         expected = ("https://rpc.example.org/alpha/read", "https://rpc.example.org/alpha/write")
         for key in (shared, personal):
             p = member.networks()[key]
             self.assertEqual((p.observer, p.validator), expected)
-        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
-            member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://other.example.org"},
-                                revision=network_revision(member.networks()))
+        mixed = member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://other.example.org"},
+                                    revision=network_revision(member.networks()))
+        self.assertEqual(member.networks()[mixed].validator, "https://other.example.org")
 
     def test_sfi_profile_saves_and_reopens_for_operator_and_member(self):
         fields = dict(name="SFI testnet", chain="sfi-testnet", shard="root",
@@ -98,10 +96,14 @@ class NetworkTests(unittest.TestCase):
             key = wallet.save_network(None, fields, revision=network_revision(wallet.networks()))
             saved = Wallet.from_env(principal=principal).networks()[key]
             self.assertEqual(saved.fields(), fields | {"validator": "http://3.68.98.65:80"})
-        for changes in ({"chain": "ASItestnet"}, {"shard": "testnet"}, {"observer": self.fields["observer"]},
-                        {"validator": PUBLIC_RPC + "/validator"}, {"validator": "http://3.68.98.65:81"}):
+        for changes in ({"chain": "ASItestnet"}, {"shard": "testnet"}):
             with self.subTest(changes=changes), self.assertRaises(WalletError):
                 NetworkProfile.parse(fields | changes)
+        devnet = dict(name="SFI devnet", chain="sfi-devnet", shard="root",
+                      observer="http://3.68.98.65:86", validator="http://3.68.98.65:87")
+        member = Wallet.from_env(principal="user:alice")
+        key = member.save_network(None, devnet, revision=network_revision(member.networks()))
+        self.assertEqual(member.networks()[key].fields(), devnet)
 
     def test_edit_default_network_and_restore_host_settings(self):
         original = NetworkProfile.host()
@@ -126,6 +128,12 @@ class NetworkTests(unittest.TestCase):
         self.assertIn(saved, fresh.networks())
 
     def test_renaming_default_follows_host_connection(self):
+        empty_host = {"CHAIN_NETWORK_ID": "", "CHAIN_SHARD_ID": "",
+                      "CHAIN_OBSERVER_URL": "", "CHAIN_DEPLOY_URL": ""}
+        with patch.dict(os.environ, empty_host):
+            self.assertEqual(NetworkProfile.host().fields(), {
+                "name": "Hive network", "chain": "ASItestnet", "shard": "testnet",
+                "observer": PUBLIC_RPC, "validator": PUBLIC_RPC + "/validator"})
         original = NetworkProfile.host()
         self.wallet.save_network("host", original.fields() | {"name": "Treasury"}, revision=self.revision())
         with patch.dict(os.environ, {"CHAIN_NETWORK_ID": "second", "CHAIN_SHARD_ID": "other",

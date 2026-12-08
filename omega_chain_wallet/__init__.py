@@ -19,7 +19,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https
-from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
+from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, profile_id, resolve_network
 from .validation import WalletChanged, WalletError, WalletPartlyChanged, _name
 
 
@@ -543,8 +543,6 @@ class Wallet:
                 key = prefix + secrets.token_hex(12)
             elif profile_id(key) not in profiles or (self.owner is not None and not key.startswith(PERSONAL_PREFIX)):
                 raise WalletError("Choose an editable saved network.")
-            if self.owner is not None:
-                check_personal_connection(profile, profiles)
             if any(p.name.casefold() == profile.name.casefold() for k, p in profiles.items() if k != key):
                 raise WalletError("A network already uses this name.")
             previous = profiles.get(key)

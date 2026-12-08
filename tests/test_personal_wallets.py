@@ -321,13 +321,13 @@ class PersonalWalletTests(unittest.TestCase):
         saved = self.host.assignments("alpha")
         self.assertEqual((saved.minds, saved.mind_networks), ({"trader": NO_ASSIGNMENT}, {"trader": key}))
 
-    def test_personal_local_connection_must_be_supported_when_used(self):
+    def test_personal_custom_rpc_can_be_used(self):
         local = dict(name="Local shard", chain="lab", shard="root", observer="http://127.0.0.1:40453",
                      validator="http://127.0.0.1:40413")
         self.assertEqual(act(self.alice, "save-network", **local)["status"], "done")
         extra = local | {"name": "Other shard", "observer": "http://127.0.0.1:40953",
                          "validator": "http://127.0.0.1:40913"}
-        self.assertEqual(act(self.alice, "save-network", **extra)["status"], "refused")
+        self.assertEqual(act(self.alice, "save-network", **extra)["status"], "done")
         shared = self.host.save_network(None, extra, revision=network_revision(self.host.networks()))
         mine = extra | {"name": "Trader shard"}
         self.assertEqual(act(self.alice, "save-network", profile=shared, **mine)["status"], "refused")
@@ -338,13 +338,11 @@ class PersonalWalletTests(unittest.TestCase):
                               actor={"kind": "mind", "id": "trader", "route": "agent", "swarm_id": "alpha"})
         self.assertEqual(self.host.selection_for_context(ctx)[1], NetworkProfile.parse(mine))
         self.host.remove_network(shared, revision=network_revision(self.host.networks()))
-        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
-            self.host.selection_for_context(ctx)
         with patch("omega_chain_wallet.balances._read_observer") as read:
             batch = program.view(self.alice, "balances-1-" + key, "unfold")["items"][0]["balances"]
         row = next(r for r in batch["rows"] if r["network"] == key)
-        self.assertIn("configured by the Hive operator", row["error"])
-        read.assert_not_called()
+        self.assertEqual(row["network"], key)
+        read.assert_called_once()
         self.assertEqual(act(self.alice, "save-network", profile=key, **(local | {"name": "Repaired"}))["status"], "done")
         self.assertEqual(self.host.selection_for_context(ctx)[1].observer, local["observer"])
 
