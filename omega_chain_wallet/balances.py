@@ -11,7 +11,8 @@ from Crypto.Hash import keccak
 from dotenv import dotenv_values
 import httpx
 
-from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https, public_destination
+from .faucets import (SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https,
+                      public_destination, public_endpoint_destination)
 from .networks import PUBLIC_RPC, resolve_network
 from .validation import WalletError
 
@@ -65,8 +66,8 @@ def _faucet_settings():
         return None
 
 
-def _status(client, observer):
-    result = client.get(observer + "/api/status")
+def _status(client, observer, options=None):
+    result = client.get(str(observer) + "/api/status", **(options or {}))
     result.raise_for_status()
     return result.json()
 
@@ -80,8 +81,8 @@ def _decimals(status, profile):
     return decimals if type(decimals) is int and 0 <= decimals <= 255 else None
 
 
-def _balance(client, observer, address):
-    result = client.get(observer + "/api/balance/" + address)
+def _balance(client, observer, address, options=None):
+    result = client.get(str(observer) + "/api/balance/" + address, **(options or {}))
     result.raise_for_status()
     data = result.json()
     if not isinstance(data, dict) or data.get("address") != address:
@@ -105,10 +106,11 @@ def _read(fn, *args):
         return None, "Observer unavailable."
 
 
-def _read_observer(client, profile, rows):
+def _read_observer(client, profile, rows, observer=None, options=None):
     # A node has limited exploratory-query capacity. Reuse its session and read serially.
     deadline = monotonic() + 10
-    status, error = _read(_status, client, profile.observer)
+    observer = observer or profile.observer
+    status, error = _read(_status, client, observer, options)
     decimals = None
     if not error:
         decimals, error = _read(_decimals, status, profile)
@@ -123,7 +125,7 @@ def _read_observer(client, profile, rows):
         if not row["faucet"]:
             row["faucet_hint"] = "Network unavailable" if has_faucet else "Faucet not configured"
         if not error:
-            row["amount"], row["error"] = (_read(_balance, client, profile.observer, row["address"])
+            row["amount"], row["error"] = (_read(_balance, client, observer, row["address"], options)
                                            if monotonic() < deadline else (None, "Observer timed out."))
 
 
@@ -133,12 +135,14 @@ def balance_page(page, profiles, selected):
     if rows:
         try:
             profile = resolve_network(profiles, selected)
+            observer, options = (public_endpoint_destination(profile.observer) if profile.pin_endpoints
+                                 else (profile.observer, {}))
         except WalletError as exc:
             for row in rows:
                 row.update(error=str(exc), faucet_hint="Connection unavailable")
         else:
             with httpx.Client(timeout=3.0, trust_env=False) as client:
-                _read_observer(client, profile, rows)
+                _read_observer(client, profile, rows, observer, options)
     return {"network": selected, "number": page.number, "pages": page.pages, "total": page.count, "rows": rows}
 
 
@@ -179,8 +183,10 @@ def _faucet_rejection(body):
 
 def _transfer(profile, key, principal, endpoint, login, personal_url):
     address = native_address(key)
-    with httpx.Client(timeout=8.0, follow_redirects=False, trust_env=False) as observer:
-        status, error = _read(_status, observer, profile.observer)
+    observer_url, observer_options = (public_endpoint_destination(profile.observer) if profile.pin_endpoints
+                                      else (profile.observer, {}))
+    with httpx.Client(timeout=8.0, follow_redirects=False, trust_env=False) as observer_client:
+        status, error = _read(_status, observer_client, observer_url, observer_options)
         if error:
             raise WalletError(error)
         _decimals(status, profile)

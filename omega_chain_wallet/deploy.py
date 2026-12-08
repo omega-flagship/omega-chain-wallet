@@ -5,9 +5,10 @@ from .networks import resolve_network
 
 
 def _matches_writer(profile, writer):
-    return (getattr(writer, "network", None), getattr(writer, "shard", None),
-            getattr(getattr(writer, "observer", None), "observer", None), getattr(writer, "base", None)) == (
-                profile.chain, profile.shard, profile.observer, profile.validator)
+    matches = (getattr(writer, "network", None), getattr(writer, "shard", None),
+               getattr(getattr(writer, "observer", None), "observer", None), getattr(writer, "base", None)) == (
+                   profile.chain, profile.shard, profile.observer, profile.validator)
+    return matches and (not profile.pin_endpoints or getattr(writer, "pinned_wallet_profile", False))
 
 
 def prepare_deploy(ctx, writer, term, *, fallback=None, required=None, owner_only=False):
@@ -47,6 +48,8 @@ def prepare_assigned_deploy(ctx, term, *, fallback=None, required=None, owner_on
         writer = Deployer()
     else:
         writer = Deployer(wallet_profile=profile)
+        if profile.pin_endpoints and getattr(writer, "pinned_wallet_profile", False) is not True:
+            raise WalletError("Personal network deploys require DNS-pinned chain-tools support.")
     return writer, _prepare(assigned, writer, term, fallback, required, owner_only)
 
 

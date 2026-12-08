@@ -1,13 +1,17 @@
 import os
+import socket
+import sys
+from dataclasses import replace
+from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision
 from omega_chain_wallet.deploy import prepare_assigned_deploy, prepare_deploy, prepare_operator_deploy
-from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC
+from omega_chain_wallet.networks import NetworkProfile, PUBLIC_RPC, resolve_network
 
 
 class NetworkTests(unittest.TestCase):
@@ -61,7 +65,7 @@ class NetworkTests(unittest.TestCase):
     def test_endpoint_validation_and_stale_assignment(self):
         for updates in ({"observer": "ftp://example.com"}, {"validator": "http://user@localhost"},
                         {"validator": "http://localhost:436/a/../p"}, {"name": ""},
-                        {"observer": "http://127.0.0.1/?secret=x"}, {"observer": PUBLIC_RPC}):
+                        {"observer": "http://127.0.0.1/?secret=x"}):
             with self.subTest(updates=updates), self.assertRaises(WalletError):
                 self.wallet.save_network(None, self.fields | updates, revision=self.revision())
         key = self.wallet.save_network(None, self.fields, revision=self.revision())
@@ -74,21 +78,79 @@ class NetworkTests(unittest.TestCase):
             self.wallet.remove_network("host", revision=self.revision())
         self.assertIsNone(self.wallet.assignments("alpha").network)
 
-    def test_custom_connection_is_shared_only_after_the_operator_configures_it(self):
-        fields = self.fields | {"observer": "https://rpc.example.org/alpha/read/api/",
-                                "validator": "https://rpc.example.org/alpha/write/api"}
+    def test_custom_connection_is_available_to_personal_and_shared_profiles(self):
+        fields = self.fields | {"observer": "https://93.184.216.34:8443/alpha/read/api/",
+                                "validator": "https://93.184.216.34:8444/alpha/write/api"}
         member = Wallet.from_env(principal="user:alice")
-        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
-            member.save_network(None, fields, revision=network_revision(member.networks()))
-        shared = self.wallet.save_network(None, fields, revision=self.revision())
         personal = member.save_network(None, fields | {"name": "My network"}, revision=network_revision(member.networks()))
-        expected = ("https://rpc.example.org/alpha/read", "https://rpc.example.org/alpha/write")
+        shared = self.wallet.save_network(None, fields, revision=self.revision())
+        expected = ("https://93.184.216.34:8443/alpha/read", "https://93.184.216.34:8444/alpha/write")
         for key in (shared, personal):
             p = member.networks()[key]
             self.assertEqual((p.observer, p.validator), expected)
-        with self.assertRaisesRegex(WalletError, "configured by the Hive operator"):
-            member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://other.example.org"},
-                                revision=network_revision(member.networks()))
+        self.assertEqual(resolve_network(member.networks(), personal), member.networks()[personal])
+        mixed = member.save_network(None, fields | {"name": "Mixed pair", "validator": "https://8.8.8.8"},
+                                    revision=network_revision(member.networks()))
+        self.assertEqual(member.networks()[mixed].validator, "https://8.8.8.8")
+
+    def test_personal_rpc_rejects_nonpublic_addresses_on_save_and_use(self):
+        member = Wallet.from_env(principal="user:alice")
+        blocked = (
+            "http://127.0.0.1:40953",
+            "http://10.0.0.5:8080",
+            "http://169.254.169.254",
+            "http://[::1]:8080",
+            "http://0.0.0.0:40453",
+            "http://private-rpc.example.test:8080",
+        )
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            address = "10.0.0.5" if host == "private-rpc.example.test" else host
+            parsed = ip_address(address)
+            family = socket.AF_INET6 if parsed.version == 6 else socket.AF_INET
+            sockaddr = ((str(parsed), port, 0, 0) if family == socket.AF_INET6
+                        else (str(parsed), port))
+            return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+        for index, endpoint in enumerate(blocked):
+            fields = {"name": f"Blocked {index}", "chain": "labnet", "shard": "root",
+                      "observer": endpoint, "validator": "http://8.8.8.8:8080"}
+            with self.subTest(endpoint=endpoint):
+                with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    with self.assertRaisesRegex(WalletError, "must resolve to public addresses"):
+                        member.save_network(None, fields, revision=network_revision(member.networks()))
+
+                key = "personal-" + f"{index:024x}"
+                profile = NetworkProfile.parse(fields)
+                with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    with self.assertRaisesRegex(WalletError, "must resolve to public addresses"):
+                        resolve_network({key: profile}, key)
+
+    def test_personal_standard_local_and_operator_shared_pairs_still_save(self):
+        member = Wallet.from_env(principal="user:alice")
+        local = {"name": "Local shard", "chain": "labnet", "shard": "root",
+                 "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"}
+        local_key = member.save_network(None, local, revision=network_revision(member.networks()))
+        self.assertEqual(resolve_network(member.networks(), local_key), NetworkProfile.parse(local))
+
+        shared = self.fields | {"name": "Operator shared"}
+        self.wallet.save_network(None, shared, revision=self.revision())
+        personal_shared = shared | {"name": "Member copy"}
+        shared_key = member.save_network(None, personal_shared,
+                                         revision=network_revision(member.networks()))
+        self.assertEqual(resolve_network(member.networks(), shared_key), NetworkProfile.parse(personal_shared))
+
+    def test_assigned_personal_deploy_requires_pinned_chain_tools(self):
+        profile = replace(NetworkProfile.parse(self.fields | {
+            "observer": "https://observer.example", "validator": "https://validator.example"}),
+                          pin_endpoints=True)
+        wallet = SimpleNamespace(selection_for_context=lambda ctx: (None, profile))
+        old_chain_tools = ModuleType("omega_chain_deploy")
+        old_chain_tools.Deployer = lambda **kwargs: SimpleNamespace()
+        with patch("omega_chain_wallet.deploy.Wallet.from_env", return_value=wallet), \
+                patch.dict(sys.modules, {"omega_chain_deploy": old_chain_tools}):
+            with self.assertRaisesRegex(WalletError, "DNS-pinned chain-tools support"):
+                prepare_assigned_deploy(self.ctx, "Nil")
 
     def test_sfi_profile_saves_and_reopens_for_operator_and_member(self):
         fields = dict(name="SFI testnet", chain="sfi-testnet", shard="root",
@@ -98,10 +160,14 @@ class NetworkTests(unittest.TestCase):
             key = wallet.save_network(None, fields, revision=network_revision(wallet.networks()))
             saved = Wallet.from_env(principal=principal).networks()[key]
             self.assertEqual(saved.fields(), fields | {"validator": "http://3.68.98.65:80"})
-        for changes in ({"chain": "ASItestnet"}, {"shard": "testnet"}, {"observer": self.fields["observer"]},
-                        {"validator": PUBLIC_RPC + "/validator"}, {"validator": "http://3.68.98.65:81"}):
+        for changes in ({"chain": "ASItestnet"}, {"shard": "testnet"}):
             with self.subTest(changes=changes), self.assertRaises(WalletError):
                 NetworkProfile.parse(fields | changes)
+        devnet = dict(name="SFI devnet", chain="sfi-devnet", shard="root",
+                      observer="http://3.68.98.65:86", validator="http://3.68.98.65:87")
+        member = Wallet.from_env(principal="user:alice")
+        key = member.save_network(None, devnet, revision=network_revision(member.networks()))
+        self.assertEqual(member.networks()[key].fields(), devnet)
 
     def test_edit_default_network_and_restore_host_settings(self):
         original = NetworkProfile.host()
@@ -126,6 +192,12 @@ class NetworkTests(unittest.TestCase):
         self.assertIn(saved, fresh.networks())
 
     def test_renaming_default_follows_host_connection(self):
+        empty_host = {"CHAIN_NETWORK_ID": "", "CHAIN_SHARD_ID": "",
+                      "CHAIN_OBSERVER_URL": "", "CHAIN_DEPLOY_URL": ""}
+        with patch.dict(os.environ, empty_host):
+            self.assertEqual(NetworkProfile.host().fields(), {
+                "name": "Hive network", "chain": "ASItestnet", "shard": "testnet",
+                "observer": PUBLIC_RPC, "validator": PUBLIC_RPC + "/validator"})
         original = NetworkProfile.host()
         self.wallet.save_network("host", original.fields() | {"name": "Treasury"}, revision=self.revision())
         with patch.dict(os.environ, {"CHAIN_NETWORK_ID": "second", "CHAIN_SHARD_ID": "other",
@@ -136,6 +208,17 @@ class NetworkTests(unittest.TestCase):
             self.assertEqual(self.wallet.selection_for_context(self.ctx), (None, None))
             self.wallet.save_network("host", NetworkProfile.host().fields(), revision=self.revision())
         self.assertEqual(self.wallet.networks()["host"], original)
+
+    def test_partial_host_config_keeps_legacy_defaults(self):
+        with patch.dict(os.environ, {"CHAIN_NETWORK_ID": "labnet"}, clear=True):
+            self.assertEqual(NetworkProfile.host().fields(), {
+                "name": "Hive network", "chain": "labnet", "shard": "root",
+                "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"})
+        with patch.dict(os.environ, {"CHAIN_OBSERVER_URL": "http://127.0.0.1:40453",
+                                     "CHAIN_DEPLOY_URL": "http://127.0.0.1:40413"}, clear=True):
+            self.assertEqual(NetworkProfile.host().fields(), {
+                "name": "Hive network", "chain": "testnet", "shard": "root",
+                "observer": "http://127.0.0.1:40453", "validator": "http://127.0.0.1:40413"})
 
     def test_bound_and_routable_deploys(self):
         try:

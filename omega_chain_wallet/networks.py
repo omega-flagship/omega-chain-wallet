@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from .faucets import SFI_FAUCET, faucet_endpoint, faucet_uses_https
+from .faucets import SFI_FAUCET, faucet_endpoint, faucet_uses_https, require_public_endpoint
 from .validation import WalletError, _name
 
 HOST = "host"
@@ -23,7 +23,7 @@ def profile_id(value):
 
 
 def node_endpoint(value, *, validator=False):
-    """Canonical HTTP(S) base for an operator-configured node, including an ingress path."""
+    """Canonical HTTP(S) base for an RPC node, including an ingress path."""
     message = "Enter an HTTP or HTTPS node URL without credentials, a query, or a fragment."
     if not isinstance(value, str) or not value.isascii() or len(value) > 256 or any(
         ord(c) <= 32 or ord(c) == 127 for c in value
@@ -50,17 +50,16 @@ def node_endpoint(value, *, validator=False):
             raise ValueError
         port = f":{parts.port}" if parts.port is not None else ""
         base = f"{parts.scheme}://{host}{port}"
-        # The public gateways have specific read/write routes and identity checks.
+        # Canonicalize the known public endpoints while preserving arbitrary custom
+        # paths, ports, and hosts for personal RPC profiles.
         if host == "rpc.testnet.asichain.io" and parts.port in (None, 443):
             if parts.scheme == "https" and "https://" + host + path == public:
                 return public
-            raise ValueError
-        if host == "3.68.98.65" and parts.port in (None, 80, 83):
+        if host == "3.68.98.65" and parts.scheme == "http":
             if parts.scheme == "http" and validator and parts.port in (None, 80) and path in ("", "/validator"):
                 return SFI_VALIDATOR
             if parts.scheme == "http" and not validator and parts.port == 83 and not path:
                 return SFI_OBSERVER
-            raise ValueError
         return base + path
     except (ValueError, TypeError):
         pass
@@ -76,6 +75,7 @@ class NetworkProfile:
     validator: str
     faucet_url: str | None = None  # None inherits the network default, empty disables the faucet.
     faucet_auth: str = field(default="", repr=False)
+    pin_endpoints: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def parse(cls, data):
@@ -89,12 +89,11 @@ class NetworkProfile:
                 raise WalletError("Use a chain and shard ID of up to 80 letters, digits, dots, underscores, colons or hyphens.")
         observer = node_endpoint(data["observer"])
         validator = node_endpoint(data["validator"], validator=True)
-        if observer == PUBLIC_RPC or validator == PUBLIC_RPC + "/validator":
-            if (data["chain"] != "ASItestnet" or data["shard"] not in ("root", "testnet")
-                    or observer != PUBLIC_RPC or validator != PUBLIC_RPC + "/validator"):
+        if (observer, validator) == (PUBLIC_RPC, PUBLIC_RPC + "/validator"):
+            if data["chain"] != "ASItestnet" or data["shard"] not in ("root", "testnet"):
                 raise WalletError("Choose a supported ASItestnet shard and its paired public observer and validator.")
-        if observer == SFI_OBSERVER or validator == SFI_VALIDATOR:
-            if (data["chain"], data["shard"], observer, validator) != SFI_CONNECTION:
+        if (observer, validator) == (SFI_OBSERVER, SFI_VALIDATOR):
+            if (data["chain"], data["shard"]) != SFI_CONNECTION[:2]:
                 raise WalletError("Use sfi-testnet, shard root, and the paired SFI observer and validator.")
         return cls(name, data["chain"], data["shard"], observer, validator)
 
@@ -110,10 +109,18 @@ class NetworkProfile:
 
     @classmethod
     def host(cls):
-        return cls.parse({"name": "Hive network", "chain": os.getenv("CHAIN_NETWORK_ID", "testnet"),
-                          "shard": os.getenv("CHAIN_SHARD_ID", "root"),
-                          "observer": os.getenv("CHAIN_OBSERVER_URL", "http://127.0.0.1:40453"),
-                          "validator": os.getenv("CHAIN_DEPLOY_URL", "http://127.0.0.1:40413")})
+        configured = {key: os.getenv(key) for key in (
+            "CHAIN_NETWORK_ID", "CHAIN_SHARD_ID", "CHAIN_OBSERVER_URL", "CHAIN_DEPLOY_URL")}
+        if not any(configured.values()):
+            defaults = {"chain": "ASItestnet", "shard": "testnet", "observer": PUBLIC_RPC,
+                        "validator": PUBLIC_RPC + "/validator"}
+        else:
+            defaults = {"chain": "testnet", "shard": "root", "observer": "http://127.0.0.1:40453",
+                        "validator": "http://127.0.0.1:40413"}
+        return cls.parse({"name": "Hive network", "chain": configured["CHAIN_NETWORK_ID"] or defaults["chain"],
+                          "shard": configured["CHAIN_SHARD_ID"] or defaults["shard"],
+                          "observer": configured["CHAIN_OBSERVER_URL"] or defaults["observer"],
+                          "validator": configured["CHAIN_DEPLOY_URL"] or defaults["validator"]})
 
     def fields(self):
         return {"name": self.name, "chain": self.chain, "shard": self.shard,
@@ -142,23 +149,24 @@ class NetworkProfile:
         return replace(profile, faucet_url=url, faucet_auth=sealed)
 
 
-def check_personal_connection(profile, profiles):
-    """Member-supplied URLs are contacted by the Hive host, including loopback URLs."""
-    if profile.observer in (PUBLIC_RPC, SFI_OBSERVER):  # parse() already validated the validator and shard.
-        return
-    pair = (profile.observer, profile.validator)
-    for host in ("127.0.0.1", "localhost", "[::1]"):
-        if pair == (f"http://{host}:40453", f"http://{host}:40413"):
-            return
-    if any(pair == (p.observer, p.validator) for key, p in profiles.items() if not key.startswith(PERSONAL_PREFIX)):
-        return
-    raise WalletError("Use a supported network preset or a connection configured by the Hive operator.")
-
-
 def resolve_network(profiles, key):
     profile = profiles.get(profile_id(key))
     if profile is None:
         raise WalletError("Choose a saved network.")
     if key.startswith(PERSONAL_PREFIX):
-        check_personal_connection(profile, profiles)
+        return replace(profile, pin_endpoints=check_personal_connection(profile, profiles))
     return profile
+
+
+def check_personal_connection(profile, profiles):
+    """Allow the standard local pair, operator-shared pairs, or public RPC hosts."""
+    pair = (profile.observer, profile.validator)
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        if pair == (f"http://{host}:40453", f"http://{host}:40413"):
+            return False
+    if any(pair == (shared.observer, shared.validator)
+           for key, shared in profiles.items() if not key.startswith(PERSONAL_PREFIX)):
+        return False
+    require_public_endpoint(profile.observer)
+    require_public_endpoint(profile.validator)
+    return True
