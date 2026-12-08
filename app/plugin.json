@@ -4,9 +4,12 @@
   "version": "0.12.3",
   "contract": "0.1",
   "module": "program.py",
-  "description": "Manage ASI:chain signers, network connections and swarm or mind assignments.",
+  "description": "Your own private ASI:chain wallet: signers, networks, balances, Chain tools and signer assignments for your minds, seen only by you.",
   "icon": "key",
   "capabilities": [
-    "commons:read"
-  ]
+    "commons:read",
+    "minds:own"
+  ],
+  "placement": "person",
+  "person_privacy": "owner"
 }
