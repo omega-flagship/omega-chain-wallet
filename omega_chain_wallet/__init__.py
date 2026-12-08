@@ -19,7 +19,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .faucets import SFI_FAUCET, basic_login, faucet_endpoint, faucet_uses_https
-from .networks import HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection, profile_id, resolve_network
+from .networks import (HOST, PERSONAL_PREFIX, NetworkProfile, check_personal_connection,
+                       owner_network_profiles, profile_id, resolve_network)
 from .validation import WalletChanged, WalletError, WalletPartlyChanged, _name
 
 
@@ -247,8 +248,11 @@ def _spent(spend, swarm, mind, generation):
 def _effective_network(vault, entry):
     """The connection an assignment signs on, read from its owner's wallet now."""
     if entry["network"] is None:
-        return _saved_default_network(vault, connection_only=True)
-    return resolve_network(_networks(vault, None), entry["network"])
+        profile = _saved_default_network(vault, connection_only=True)
+        if profile is None:
+            return None
+        return resolve_network(owner_network_profiles({HOST: profile}), HOST)
+    return resolve_network(owner_network_profiles(_networks(vault, None)), entry["network"])
 
 
 def _network_binding(network, profile):
@@ -501,8 +505,9 @@ PERSONAL_SIGNER_LIMIT = 32
 
 
 class Wallet:
-    def __init__(self, vault, config, *, principal=None):
+    def __init__(self, vault, config, *, principal=None, pin_networks=False):
         self.owner = _principal_tag(principal) if principal is not None else None
+        self.pin_networks = pin_networks
         self.vault = Path(vault).expanduser().absolute()
         self.config = Path(config).expanduser().absolute()
         config_root = self.config.resolve()
@@ -527,7 +532,7 @@ class Wallet:
             for root in (base.vault, base.config):
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 (root / "people").mkdir(mode=0o700, exist_ok=True)
-        return cls(base.vault / "people" / folder, base.config / "people" / folder)
+        return cls(base.vault / "people" / folder, base.config / "people" / folder, pin_networks=True)
 
     def initialize(self):
         with _directory(self.vault, create=True) as vault:
@@ -706,9 +711,11 @@ class Wallet:
         try:
             with _directory(self.vault) as vault:
                 _lock(vault, fcntl.LOCK_SH, bounded=True)
-                return _networks(vault, self.owner)
+                profiles = _networks(vault, self.owner)
+                return owner_network_profiles(profiles) if self.pin_networks else profiles
         except FileNotFoundError:
-            return _networks(None)
+            profiles = _networks(None)
+            return owner_network_profiles(profiles) if self.pin_networks else profiles
 
     def _faucet_binding(self, key, url):
         owner = self.owner if key.startswith(PERSONAL_PREFIX) else None
@@ -740,7 +747,9 @@ class Wallet:
                 key = prefix + secrets.token_hex(12)
             elif profile_id(key) not in profiles or (self.owner is not None and not key.startswith(PERSONAL_PREFIX)):
                 raise WalletError("Choose an editable saved network.")
-            if self.owner is not None:
+            if self.pin_networks:
+                check_personal_connection(profile, {HOST: NetworkProfile.host()})
+            elif self.owner is not None:
                 check_personal_connection(profile, profiles)
             if any(p.name.casefold() == profile.name.casefold() for k, p in profiles.items() if k != key):
                 raise WalletError("A network already uses this name.")
@@ -899,7 +908,7 @@ class Wallet:
                 if networks_revision is not None and networks_revision != network_revision(profiles):
                     raise WalletChanged("Networks changed. Refresh and try again.")
                 if network is not None:
-                    resolve_network(profiles, network)
+                    resolve_network(owner_network_profiles(profiles) if self.pin_networks else profiles, network)
             # A mind is in one swarm: its assignment follows it, and only one entry ever names it.
             previous = sorted(s for s, minds in record.items() if mind in minds)
             for s in previous:

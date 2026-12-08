@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -29,6 +30,7 @@ def mind_ctx(mind, swarm, owner):
 
 class FakeWriter:
     """Signs exactly as omega_chain_deploy.Deployer does: through Wallet.from_env().sign_digest. Never submits."""
+    pinned_wallet_profile = True
     network = shard = base = None
     observer = None
 
@@ -128,6 +130,35 @@ class OwnerAssignments(unittest.TestCase):
         person = Wallet.for_person("user:alice")
         fields = {"name": "Local shard", "chain": "local", "shard": "root", "observer": observer, "validator": validator}
         return person.save_network(key, fields, revision=network_revision(person.networks()))
+
+    def public_network(self):
+        person = Wallet.for_person("user:alice")
+        fields = {"name": "Owner test RPC", "chain": "labnet", "shard": "root",
+                  "observer": "http://rpc.example:8080", "validator": "http://rpc.example:8081"}
+        return person.save_network(None, fields, revision=network_revision(person.networks()))
+
+    def test_owner_network_is_pinned_and_dns_is_rechecked_before_deploy(self):
+        public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 8080))]
+        private = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080))]
+        with patch("socket.getaddrinfo", return_value=public):
+            key = self.public_network()
+        self.assertTrue(Wallet.for_person("user:alice").networks()[key].pin_endpoints)
+        with patch("socket.getaddrinfo", return_value=public):
+            self.assertEqual(self.assign(self.alice, "a_m1", self.key, network=key)["status"], "done")
+        m1 = mind_ctx("a_m1", "s_defi", "user:alice")
+
+        with patch("socket.getaddrinfo", return_value=public):
+            _, profile, _ = Wallet.from_env().selection_with_grant(m1)
+            self.assertTrue(profile.pin_endpoints)
+            writer = FakeWriter(profile)
+            prepare_deploy(m1, writer, "public endpoint", required=self.key)
+        self.assertEqual(writer.signed[0][0], self.key)
+
+        writer = FakeWriter(profile)
+        with patch("socket.getaddrinfo", return_value=private), self.assertRaisesRegex(
+                WalletError, "must resolve to public addresses"):
+            prepare_deploy(m1, writer, "rebound endpoint", required=self.key)
+        self.assertEqual(writer.signed, [])
 
     def test_in_flight_action_rejected_when_the_assignment_is_removed_and_recreated(self):
         self.assign(self.alice, "a_m1", self.key)

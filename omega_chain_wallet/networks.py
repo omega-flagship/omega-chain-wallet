@@ -155,17 +155,34 @@ def resolve_network(profiles, key):
         raise WalletError("Choose a saved network.")
     if key.startswith(PERSONAL_PREFIX):
         return replace(profile, pin_endpoints=check_personal_connection(profile, profiles))
+    if profile.pin_endpoints:
+        # Owner-only wallet profiles use net-* IDs, but remain member-supplied destinations.
+        # Re-resolve on every use so a DNS change after save cannot bypass the check.
+        require_public_endpoint(profile.observer)
+        require_public_endpoint(profile.validator)
     return profile
+
+
+def owner_network_profiles(profiles):
+    """Mark owner-vault networks for DNS pinning without resolving them during a catalog read."""
+    shared = {HOST: NetworkProfile.host()}
+    return {key: replace(profile, pin_endpoints=not _connection_exception(profile, shared))
+            for key, profile in profiles.items()}
+
+
+def _connection_exception(profile, profiles):
+    """Whether this exact pair is the supported local shard or an operator-shared connection."""
+    pair = (profile.observer, profile.validator)
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        if pair == (f"http://{host}:40453", f"http://{host}:40413"):
+            return True
+    return any(pair == (shared.observer, shared.validator)
+               for key, shared in profiles.items() if not key.startswith(PERSONAL_PREFIX))
 
 
 def check_personal_connection(profile, profiles):
     """Allow the standard local pair, operator-shared pairs, or public RPC hosts."""
-    pair = (profile.observer, profile.validator)
-    for host in ("127.0.0.1", "localhost", "[::1]"):
-        if pair == (f"http://{host}:40453", f"http://{host}:40413"):
-            return False
-    if any(pair == (shared.observer, shared.validator)
-           for key, shared in profiles.items() if not key.startswith(PERSONAL_PREFIX)):
+    if _connection_exception(profile, profiles):
         return False
     require_public_endpoint(profile.observer)
     require_public_endpoint(profile.validator)

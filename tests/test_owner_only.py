@@ -15,6 +15,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app import program
+from omega_chain_wallet import Wallet, WalletError
+from omega_chain_wallet.networks import resolve_network
 
 
 def ctx(principal, swarm_owner, *, swarm="s_own", visibility="private", role="member", local_operator=False,
@@ -131,6 +133,12 @@ class OwnerOnly(unittest.TestCase):
         fields = {k: net[k] for k in ("name", "chain", "shard", "observer", "validator")} | changes
         return g, program.act(c, "save-network", [], dict(fields, profile=key, base_revision=g["revision"]))
 
+    def _save_new_network(self, c, **changes):
+        g = view(c)
+        net = next(n for n in g["items"][0]["networks"] if n["id"] == "host")
+        fields = {k: net[k] for k in ("name", "chain", "shard", "observer", "validator")} | changes
+        return g, program.act(c, "save-network", [], dict(fields, profile="", base_revision=g["revision"]))
+
     def test_owner_faucet_login_is_sealed_and_never_shown(self):
         g = view(self.alice)
         url, login = "https://faucet.example", ["fixture-user", "fixture-password"]
@@ -179,6 +187,38 @@ class OwnerOnly(unittest.TestCase):
         self.assertRegex(r["message"], "supported network preset|must resolve to public addresses")
         _, r = self._save(self.alice, name="My testnet")
         self.assertEqual(r["status"], "done", r)
+
+    def test_owner_networks_are_revalidated_and_marked_for_pinning(self):
+        public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 8080))]
+        private = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 8080))]
+        with patch("socket.getaddrinfo", return_value=public):
+            _, result = self._save_new_network(
+                self.alice, name="Owner test RPC", chain="labnet", shard="root",
+                observer="http://rpc.example:8080", validator="http://rpc.example:8081")
+        self.assertEqual(result["status"], "done", result)
+        key = result["detail"]["profile"]
+        wallet = Wallet.for_person("user:alice")
+        profiles = wallet.networks()
+        self.assertTrue(profiles[key].pin_endpoints)
+
+        with patch("socket.getaddrinfo", return_value=public):
+            profile = resolve_network(profiles, key)
+        self.assertTrue(profile.pin_endpoints)
+        with patch("socket.getaddrinfo", return_value=private), self.assertRaisesRegex(
+                WalletError, "must resolve to public addresses"):
+            resolve_network(profiles, key)
+
+    def test_owner_network_operator_and_local_pairs_remain_exceptions(self):
+        wallet = Wallet.for_person("user:alice")
+        profiles = wallet.networks()
+        self.assertFalse(profiles["host"].pin_endpoints)
+        with patch("socket.getaddrinfo", side_effect=AssertionError("exception should not resolve DNS")):
+            _, result = self._save_new_network(
+                self.alice, name="Local shard", chain="local", shard="root",
+                observer="http://127.0.0.1:40453", validator="http://127.0.0.1:40413")
+            self.assertEqual(result["status"], "done", result)
+        local_key = result["detail"]["profile"]
+        self.assertFalse(Wallet.for_person("user:alice").networks()[local_key].pin_endpoints)
 
 
 if __name__ == "__main__":
