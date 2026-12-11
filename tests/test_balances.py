@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import socket
 from dataclasses import replace
 from tempfile import TemporaryDirectory
@@ -59,12 +60,25 @@ class BalanceTests(unittest.TestCase):
         if req.url.path == "/api/status":
             return httpx.Response(200, json={"networkId": "ASItestnet", "shardId": self.shard,
                                              "isReady": True, "nativeTokenDecimals": self.decimals})
+        if req.url.path == "/api/explore-deploy":
+            self.assertEqual(req.method, "POST")
+            return self.batch_response(req)
         if req.url.path.startswith("/api/balance/"):
             return httpx.Response(200, json={"address": req.url.path.split("/")[-1], "balance": self.amount})
         if req.url.path == "/api/transfer":
             return httpx.Response(self.transfer_status, json=self.transfer_json,
                                   headers={"Location": "https://redirect.invalid/"})
         self.fail(req.url.path)
+
+    def batch_response(self, req):
+        addresses = re.findall(r'read!\("([A-Za-z0-9]+)"\)', json.loads(req.content)["term"])
+        exprs = [self.balance_tuple(address, self.amount) for address in reversed(addresses)]
+        shard = "root" if str(req.url) == SFI_OBSERVER + "/api/explore-deploy" else self.shard
+        return httpx.Response(200, json={"expr": exprs, "block": {"shardId": shard}})
+
+    @staticmethod
+    def balance_tuple(address, amount):
+        return {"ExprTuple": {"data": [{"ExprString": {"data": address}}, {"ExprBigInt": {"data": amount}}]}}
 
     def view(self, number=1, profile="host"):
         return program.view(self.ctx, f"balances-{number}-{profile}", "unfold")
@@ -373,13 +387,70 @@ class BalanceTests(unittest.TestCase):
         self.wallet.save_network(None, fields, revision=network_revision(self.wallet.networks()))
         for i in range(2, 35):
             self.wallet.import_secret(i.to_bytes(32, "big"))
-        batches = [self.view(n)["items"][0]["balances"] for n in range(1, 6)]
-        self.assertEqual([b["number"] for b in batches], [1, 2, 3, 4, 5])
-        self.assertTrue(all(b["pages"] == 5 and b["total"] == 34 for b in batches))
+        batches = [self.view(n)["items"][0]["balances"] for n in range(1, 5)]
+        self.assertEqual([b["number"] for b in batches], [1, 2, 3, 4])
+        self.assertTrue(all(b["pages"] == 4 and b["total"] == 34 for b in batches))
+        self.assertEqual([r.url.path for r in self.calls], ["/api/status", "/api/explore-deploy"] * 4)
+        self.assertTrue(all(row["amount"] == self.amount for b in batches for row in b["rows"]))
         self.assertEqual({r["key"] for b in batches for r in b["rows"]}, set(self.wallet.public_keys()))
         self.assertEqual({r["network"] for b in batches for r in b["rows"]}, {"host"})
         self.assertEqual(self.view(999)["items"][0]["balances"], batches[-1])
-        self.assertEqual(len(batches[-1]["rows"]), 2)
+        self.assertEqual(len(batches[-1]["rows"]), 4)
+
+    def test_batch_matches_addresses_and_preserves_partial_results(self):
+        addresses = [balances.native_address(self.key)]
+        for i in range(2, 6):
+            addresses.append(balances.native_address(self.wallet.import_secret(i.to_bytes(32, "big"))))
+        response = {"expr": [self.balance_tuple(addresses[3], "0"), self.balance_tuple(addresses[1], "22"),
+                             self.balance_tuple(addresses[0], self.amount), self.balance_tuple(addresses[1], "23"),
+                             self.balance_tuple(addresses[2], "-8")], "block": {"shardId": self.shard}}
+        with patch.object(self, "batch_response", return_value=httpx.Response(200, json=response)):
+            rows = {r["address"]: r for r in self.view()["items"][0]["balances"]["rows"]}
+        self.assertEqual(rows[addresses[0]]["amount"], self.amount)
+        self.assertEqual(rows[addresses[3]]["amount"], "0")
+        for i in (1, 2, 4):
+            self.assertIsNone(rows[addresses[i]]["amount"])
+            self.assertIn("invalid balance", rows[addresses[i]]["error"])
+
+    def test_sfi_reads_ten_signers_with_one_status_check_and_batch(self):
+        fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
+        profile = self.save_faucet("inherit", key="", change=fields)["detail"]["profile"]
+        keys = {self.key} | {self.wallet.import_secret(i.to_bytes(32, "big")) for i in range(2, 11)}
+        self.calls.clear()
+        # A slow status check leaves only the remaining page budget for the query.
+        with patch.object(balances, "monotonic", side_effect=[100, 145]):
+            root = self.view(1, profile)["items"][0]
+        page = root["balances"]
+        self.assertEqual(page["pages"], 1)
+        self.assertEqual({row["key"] for row in page["rows"]}, keys)
+        self.assertTrue(all(row["amount"] == self.amount and row["error"] is None for row in page["rows"]))
+        self.assertEqual([r.url.path for r in self.calls], ["/api/status", "/api/explore-deploy"])
+        self.assertEqual([r.extensions["timeout"]["read"] for r in self.calls], [60, 75])
+        profiles = {p["id"]: p for p in root["networks"]}
+        self.assertGreater(profiles[profile]["balance_view_timeout_ms"], balances.SFI_PAGE_SECONDS * 1000)
+        self.assertNotIn("balance_view_timeout_ms", profiles["host"])
+
+    def test_sfi_reports_which_observer_read_timed_out(self):
+        fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
+        profile = self.save_faucet("inherit", key="", change=fields)["detail"]["profile"]
+        self.wallet.import_secret((2).to_bytes(32, "big"))
+        with patch.object(balances, "_status", side_effect=httpx.ReadTimeout("slow status")):
+            self.calls.clear()
+            rows = self.view(1, profile)["items"][0]["balances"]["rows"]
+            self.assertTrue(all(r["error"] == "Observer timed out checking network status." for r in rows))
+            self.assertFalse(self.calls)
+        with patch.object(self, "batch_response", side_effect=httpx.ReadTimeout("slow query")):
+            rows = self.view(1, profile)["items"][0]["balances"]["rows"]
+            self.assertTrue(all(r["error"] == "Observer timed out reading the balance batch." for r in rows))
+            self.assertEqual([r.url.path for r in self.calls], ["/api/status", "/api/explore-deploy"])
+
+    def test_rate_limited_batch_retries_once_without_per_address_requests(self):
+        self.wallet.import_secret((2).to_bytes(32, "big"))
+        with patch.object(self, "batch_response", return_value=httpx.Response(429)), patch.object(balances, "sleep") as wait:
+            rows = self.view()["items"][0]["balances"]["rows"]
+        self.assertEqual([r.url.path for r in self.calls], ["/api/status", "/api/explore-deploy", "/api/explore-deploy"])
+        wait.assert_called_once_with(1)
+        self.assertTrue(all(r["error"] == "Observer busy. Refresh to try again." for r in rows))
 
     def test_claim_authority_revision_and_target(self):
         revision = self.view()["revision"]
@@ -430,7 +501,9 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual([r["key"] for r in b["items"][0]["balances"]["rows"]], [other])
         self.assertEqual(self.claim(b["revision"], signer=keys[0])["status"], "refused")
         self.assertEqual(self.claim(b["revision"], signer=other)["status"], "done")
-        self.assertEqual(len([r for r in self.calls if r.method == "POST"]), 2)
+        transfers = [r for r in self.calls if r.method == "POST" and r.url.path == "/api/transfer"]
+        self.assertEqual([json.loads(r.content)["to_address"] for r in transfers],
+                         [balances.native_address(keys[0]), balances.native_address(other)])
 
     def test_faucet_reports_observer_and_eligibility_failures_separately(self):
         fields = dict(name="SFI", chain="sfi-testnet", shard="root", observer=SFI_OBSERVER, validator=SFI_VALIDATOR)
