@@ -6,6 +6,7 @@ const pending = new Map();
 let page = 1;
 let balancePage = 1;
 let balanceSnapshot;
+let balanceRoster;
 let revision;
 let recipient;
 let mode;
@@ -27,13 +28,13 @@ let assignmentLoad = 0;
 // Each host context owns its requests, editor and encryption recipient.
 let contextVersion = 0;
 
-function request(op, body) {
+function request(op, body, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const id = 'wallet-' + (++sequence);
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error('The host did not reply. Refresh to check the wallet.'));
-    }, 20000);
+    }, timeoutMs);
     pending.set(id, {resolve, reject, timer});
     parent.postMessage({type: 'app-request', channel, id, op, body}, origin);
   });
@@ -600,64 +601,125 @@ function renderBalanceNetworks() {
   if (!networks.length) el('balance-status').textContent = 'Sign in to view your balances.';
 }
 
+function rememberSignerPage(graph, wallet) {
+  const catalog = balanceCatalog(graph.revision);
+  if (balanceRoster?.catalog !== catalog) {
+    balanceRoster = {catalog, pages: wallet.pages, total: wallet.count, byPage: new Map()};
+  }
+  balanceRoster.byPage.set(wallet.page, graph.items.filter(item => item.kind === 'public-key'));
+}
+
+function showBalanceRoster(snapshot, roster) {
+  snapshot.rows = [];
+  for (let number = 1; number <= roster.pages; number++) {
+    const signers = roster.byPage.get(number);
+    if (signers) snapshot.rows.push(...signers);
+  }
+  renderBalancePage();
+}
+
 async function selectBalanceNetwork(force = false) {
   const network = el('balance-network').value;
-  if (!force && network === (balanceSnapshot?.network || '')) return;
-  resetBalances();
-  if (!network) return;
-  el('balance-network').value = network;
-  const snapshot = {network, catalog: balanceCatalog(revision), rows: [], total: 0};
+  const roster = balanceRoster;
+  if (!roster || !networks.length || (!force && network === balanceSnapshot?.network)) return;
+  if (!force) balancePage = 1;
+  const snapshot = {network, catalog: roster.catalog, rows: [], total: roster.total, results: new Map()};
   balanceSnapshot = snapshot;
-  el('balance-status').textContent = 'Reading native balances…';
-  try {
-    for (let number = 1; ; number++) {
-      const graph = await request('view', {focus: 'balances-' + number + '-' + network, stage: 'unfold'});
-      if (balanceSnapshot !== snapshot) return;
-      const data = graph.items?.find(item => item.kind === 'wallet')?.balances;
-      if (data?.network !== network || data.number !== number || balanceCatalog(graph.revision) !== snapshot.catalog) {
-        throw new Error('The wallet changed. Refresh the wallet, then choose a network.');
-      }
-      snapshot.total = data.total;
-      snapshot.rows.push(...data.rows);
-      renderBalancePage(true);
-      if (number >= data.pages) break;
+  el('balance-feedback').textContent = '';
+  const status = el('balance-status');
+  status.textContent = !roster.total ? 'Generate or import a signer to see its native balance.' :
+    network ? 'Reading native balances…' : 'Choose a network to read balances.';
+  showFreshness();
+  showBalanceRoster(snapshot, roster);
+  function checkCatalog(graph) {
+    if (!graph.revision || balanceCatalog(graph.revision) !== snapshot.catalog) {
+      resetBalances();
+      status.textContent = 'The wallet changed. Refresh the wallet to see the current signers.';
+      return false;
     }
+    return true;
+  }
+  try {
+    for (let number = 1; number <= roster.pages; number++) {
+      if (roster.byPage.has(number)) continue;
+      const graph = await request('view', {focus: 'page-' + number, stage: 'unfold'});
+      if (balanceSnapshot !== snapshot || !checkCatalog(graph)) return;
+      const wallet = graph.items.find(item => item.kind === 'wallet');
+      if (wallet?.page !== number || wallet.count !== roster.total) throw new Error('Refresh to reload the signer list.');
+      rememberSignerPage(graph, wallet);
+      showBalanceRoster(snapshot, roster);
+    }
+    if (!network || !roster.total) return;
+    const timeoutMs = networks.find(profile => profile.id === network)?.balance_view_timeout_ms;
+    for (let number = 1; ; number++) {
+      const graph = await request('view', {focus: 'balances-' + number + '-' + network, stage: 'unfold'}, timeoutMs);
+      if (balanceSnapshot !== snapshot || !checkCatalog(graph)) return;
+      const data = graph.items?.find(item => item.kind === 'wallet')?.balances;
+      if (data?.network !== network || data.number !== number || data.total !== roster.total) {
+        throw new Error('Refresh to reload balances for this network.');
+      }
+      for (const result of data.rows) snapshot.results.set(result.key, result);
+      // Update only newly returned cells; other rows keep focus and their spinner.
+      for (const row of el('balance-rows').children) {
+        if (row.querySelector('.balance-value').hasAttribute('data-loading') && snapshot.results.has(row.dataset.key)) {
+          renderBalanceCells(row, snapshot);
+        }
+      }
+      if (number >= data.pages) break;
+      status.textContent = 'Checked ' + snapshot.results.size + ' of ' + snapshot.total + ' balances…';
+    }
+    if (snapshot.results.size !== snapshot.total) throw new Error('Some balances were missing. Refresh to try again.');
     snapshot.checkedAt = Date.now();
     showFreshness();
-    el('balance-status').textContent = snapshot.rows.length ? '' : 'Generate or import a signer to see its native balance.';
+    status.textContent = '';
   } catch (error) {
     if (balanceSnapshot !== snapshot) return;
-    resetBalances();
-    el('balance-status').textContent = error.message;
+    snapshot.failure = error.message;
+    status.textContent = error.message;
+    renderBalancePage();
   }
 }
 
-function renderBalancePage(append = false) {
+function renderBalanceCells(row, snapshot) {
+  const balance = snapshot.results.get(row.dataset.key);
+  const cell = row.querySelector('.balance-value');
+  const action = row.querySelector('.balance-action');
+  action.replaceChildren();
+  cell.toggleAttribute('data-loading', Boolean(snapshot.network && !balance && !snapshot.failure));
+  if (!balance) {
+    cell.textContent = !snapshot.network ? '—' : snapshot.failure ? 'Unavailable' : 'Loading…';
+    return;
+  }
+  cell.textContent = balance.error || formatBalance(balance.amount, balance.decimals, balance.symbol);
+  if (balance.faucet) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.disabled = busy;
+    button.textContent = 'Faucet';
+    button.setAttribute('aria-label', 'Request faucet funds for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
+    button.onclick = () => claimFaucet(balance);
+    action.append(button);
+  } else {
+    const hint = document.createElement('small');
+    hint.textContent = balance.faucet_hint || '';
+    action.append(hint);
+  }
+}
+
+function renderBalancePage() {
   const list = el('balance-rows');
-  if (!append) list.replaceChildren();
   const size = Number(el('balance-page-size').value);
   const start = (balancePage - 1) * size;
-  const rows = balanceSnapshot?.rows.slice(start + list.childElementCount, start + size) || [];
-  el('balance-table').hidden = !list.childElementCount && !rows.length;
+  const signers = balanceSnapshot?.rows.slice(start, start + size) || [];
+  list.replaceChildren();
+  el('balance-table').hidden = !signers.length;
   updateBalanceNavigation();
-  for (const balance of rows) {
+  for (const signer of signers) {
     const row = el('balance-row').content.firstElementChild.cloneNode(true);
-    row.querySelector('.balance-name').textContent = balance.name || shortKey(balance.key);
-    row.querySelector('.balance-address').textContent = balance.address;
-    row.querySelector('.balance-value').textContent = balance.error || formatBalance(balance.amount, balance.decimals, balance.symbol);
-    const action = row.querySelector('.balance-action');
-    if (balance.faucet) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = 'Faucet';
-      button.setAttribute('aria-label', 'Request faucet funds for ' + (balance.name || balance.address) + ' on ' + networkName(balance.network));
-      button.onclick = () => claimFaucet(balance);
-      action.append(button);
-    } else {
-      const hint = document.createElement('small');
-      hint.textContent = balance.faucet_hint;
-      action.append(hint);
-    }
+    row.dataset.key = signer.public_key;
+    row.querySelector('.balance-name').textContent = signer.name || shortKey(signer.public_key);
+    row.querySelector('.balance-address').textContent = signer.address;
+    renderBalanceCells(row, balanceSnapshot);
     list.append(row);
   }
 }
@@ -700,7 +762,9 @@ function render(graph) {
   el('actions').hidden = !recipient;
   hostNetwork = wallet.host_network;
   renderNetworks(wallet.networks);
+  rememberSignerPage(graph, wallet);
   renderBalanceNetworks();
+  if (!el('panel-balances').hidden && !balanceSnapshot) selectBalanceNetwork();
   renderAssignments(wallet, items);
   el('load-status').textContent = '';
   const signers = items.filter(item => item.kind === 'public-key' && /^04[0-9a-f]{128}$/.test(item.public_key));
@@ -724,6 +788,7 @@ function clearView() {
   el('network-access').hidden = true;
   el('network-controls').hidden = true;
   networks = [];
+  balanceRoster = null;
   hostNetwork = null;
   el('networks').replaceChildren();
   resetBalances();
@@ -966,6 +1031,7 @@ function selectTab(tab) {
   const refreshLabel = tab.id === 'tab-balances' ? 'Refresh balances' : 'Refresh wallet';
   el('refresh').title = refreshLabel;
   el('refresh').setAttribute('aria-label', refreshLabel);
+  if (tab.id === 'tab-balances') selectBalanceNetwork();
   showFreshness();
   tab.focus();
 }
@@ -1020,6 +1086,13 @@ el('network-editor').onkeydown = event => {
 };
 el('refresh').onclick = async () => {
   const selectedNetwork = el('panel-balances').hidden ? '' : el('balance-network').value;
+  if (selectedNetwork && balanceSnapshot) {
+    // Supersede any outstanding reads as soon as the user requests fresh balances.
+    balanceSnapshot = {...balanceSnapshot, results: new Map(), failure: null, checkedAt: 0};
+    el('balance-status').textContent = 'Reading native balances…';
+    renderBalancePage();
+    showFreshness();
+  }
   clearNetworkMessages();
   clearAssignmentMessages();
   el('notice').textContent = '';

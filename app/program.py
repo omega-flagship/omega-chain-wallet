@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from omega_chain_wallet.balances import BATCH, SIGNERS_PER_PAGE, balance_page, native_address, request_faucet
+from omega_chain_wallet.balances import SFI_PAGE_SECONDS, SIGNERS_PER_PAGE, balance_page, balance_page_size, native_address, request_faucet
 from omega_chain_wallet.faucets import basic_login, faucet_endpoint, faucet_uses_https
 from omega_chain_wallet.networks import PERSONAL_PREFIX, NetworkProfile, resolve_network
 from omega_chain_wallet import NO_ASSIGNMENT, Wallet, WalletChanged, WalletError, network_revision, wallet_revision
@@ -125,7 +125,7 @@ def view(ctx, focus, stage):
         number = int(match[1]) if match else 1
         selected = balances[2] if balances and profiles and balances[2] in profiles else None
         page = wallet.signer_page(int(balances[1]) if selected else number,
-                                  size=BATCH if selected else SIGNERS_PER_PAGE,
+                                  size=balance_page_size(profiles[selected]) if selected else SIGNERS_PER_PAGE,
                                   focus=None if match or balances else focus, named_keys=named_keys)
     except (WalletError, OSError, RuntimeError) as exc:
         summary = str(exc) if isinstance(exc, WalletError) else "The host could not read the public key list."
@@ -151,6 +151,9 @@ def view(ctx, focus, stage):
             fields = profile.fields() if editable else {"name": profile.name, "chain": profile.chain, "shard": profile.shard}
             if editable:
                 fields.update(faucet_url=profile.faucet_url, has_faucet_login=bool(profile.faucet_auth))
+            if profile.is_sfi:
+                # Include headroom for connecting to the observer and returning the view through Hive.
+                fields["balance_view_timeout_ms"] = (SFI_PAGE_SECONDS + 15) * 1000
             root["networks"].append({"id": key, "editable": editable, **fields})
         revision += f"/{network_revision(profiles)}"
         if selected:
