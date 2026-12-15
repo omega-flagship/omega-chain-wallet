@@ -24,7 +24,9 @@ Profiles added by the local operator are shared with all accounts. Editing a pro
 
 ## Native balances and faucets
 
-Open **Apps → ASI:chain Wallet → Native Balances** while signed in. Choose a network above the table to read its native balances. Each row shows one signer and its wallet address. Choose 10, 20, or 50 rows per page. Changing the page size, paging, switching tabs, and refreshing the wallet reuse the balances loaded for that network. Select a different option and then return to the network for a new reading. The host checks the observer's network and shard, reads its published token precision, and queries `/api/balance/<address>`. If the observer omits token precision, the wallet shows exact atomic units. An unreachable observer produces an error on its own rows.
+Open **Apps → ASI:chain Wallet → Native Balances** and choose a network. Each row shows one signer and its wallet address. The wallet checks the observer’s network and shard, then reads balances together at the same finalized block using a read-only query. It groups up to ten addresses on ASI public testnet and on the SFI testnet preset. The wallet allows up to two minutes for an SFI testnet batch, including the status check. Single addresses and other networks use `/api/balance/<address>`. Amounts use the observer’s published token precision, or exact atomic units if it omits precision.
+
+Choose 10, 20, or 50 rows per page. Paging and switching tabs reuse the loaded balances. Click **Refresh balances** or select another network for a fresh reading.
 
 In **Networks → Add network** or **Edit**, choose a faucet setting for the profile.
 

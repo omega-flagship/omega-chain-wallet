@@ -151,6 +151,16 @@ nav { justify-content: flex-end; margin-top: 14px; color: var(--secondary); }
 #balance-table tr > :last-child { text-align: end; }
 .balance-address { margin-top: 4px; font-weight: 400; }
 .balance-value { font-variant-numeric: tabular-nums; }
+.balance-value[data-loading] { color: var(--muted); }
+.balance-value[data-loading]::before {
+  content: ''; display: inline-block; vertical-align: -.1em; margin-inline-end: .45em;
+  width: .8em; height: .8em; border: 2px solid var(--control); border-top-color: var(--accent);
+  border-radius: 50%; animation: balance-spin .9s linear infinite;
+}
+@keyframes balance-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  .balance-value[data-loading]::before { animation: none; }
+}
 #balance-pages { margin: 0 0 12px; }
 .balance-action button { min-height: 36px; }
 #balance-status, .balance-action small { color: var(--muted); }
